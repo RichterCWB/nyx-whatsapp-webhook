@@ -1,0 +1,1 @@
+{"description":"Webhook da WhatsApp Cloud API (Meta) para a Nyx — recebe leads e salva em leads.jsonl","engines":{"node":">=18"},"main":"server.js","name":"nyx-whatsapp-webhook","scripts":{"start":"node server.js"},"version":"1.0.0"}

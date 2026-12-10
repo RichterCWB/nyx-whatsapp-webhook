@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: nyx-whatsapp-webhook
+    env: node
+    plan: free
+    startCommand: node server.js
+    envVars:
+      - key: VERIFY_TOKEN
+        sync: false
+      - key: APP_SECRET
+        sync: false
