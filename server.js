@@ -433,6 +433,15 @@ async function handleLeadMessage(conv, lead, text) {
     if (/\b(sim|consigo|posso|tenho|ok|pode)\b/.test(t)) { d.aberturaCaucao = true; }
     else if (/\b(nao|sem condicoes)\b/.test(t)) { d.aberturaCaucao = false; }
   }
+  // Pediu humano: registra e reconhece; se ficar 5 min sem responder,
+  // o tick encaminha para a consultora da vez sem fechar a qualificação.
+  if (/\b(atendente humano|falar com (um )?(humano|agente|atendente)|passar para um agente|pessoa de verdade)\b/.test(t)) {
+    lead.humanRequestedAt = new Date().toISOString();
+    conv.stage = 'aguardando_humano';
+    await sendText(lead.phone, 'Entendi, vou passar seu atendimento para a nossa consultora com tudo que já conversamos. Se quiser adiantar os melhores dias e horários para visitar, pode me mandar por aqui.');
+    saveStateSoon();
+    return;
+  }
   const querEncaminhar = /\b(pode encaminhar|pode passar|quero visitar|agenda|me chama|falar com (a )?consultora|falar com (o )?corretor)\b/.test(t);
   const q = nextQuestion(lead);
   if (!q || querEncaminhar) {
@@ -476,7 +485,7 @@ async function handleSetorMessage(kind, from, text){
 async function handleConsultoraMessage(consultora, text) {
   const t = norm(text);
   const day = spParts().date;
-  if (/estou online|oi,? estou|check.?in/.test(t)) {
+  if (/estou on-?line|oi,? estou|check.?in/.test(t)) {
     state.checkins[day] = state.checkins[day] || {};
     state.checkins[day][consultora.id] = new Date().toISOString();
     saveStateSoon();
@@ -542,6 +551,12 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia lead franciele')) {
+    const lead=Object.values(state.leads).filter(l=>l.status==='em_qualificacao'||l.status==='aguardando_consultora_online').sort((a,b)=>b.createdAt.localeCompare(a.createdAt))[0];
+    if(lead){const conv=state.conversations[normalizeWa(lead.phone)];await forwardLead(lead,conv,{consultoraForcada:CONSULTORAS[0],motivo:'pedido do Jean'});await sendText(from,'Lead enviado para a Franciele.');}
+    else await sendText(from,'Nenhum lead aguardando encaminhamento.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('novidade equipe')) {
     await sendText(CONSULTORAS[0].wa, 'Novidade: agora você também pode me consultar direto por aqui. Manda "meus leads", "leads A" ou "status [nome do cliente]". Para atualizar, escreve por exemplo: "atualiza status Maria visita agendada". Também vale "proposta feita", "fechou" ou "perdeu". Você vê só os seus leads. Testa aí e me fala se respondeu certinho!');
     await sendText(CONSULTORAS[1].wa, 'Novidade: agora você também pode me consultar direto por aqui. Manda "meus leads", "leads A" ou "status [nome do cliente]". Para atualizar, escreve por exemplo: "atualiza status Maria visita agendada". Também vale "proposta feita", "fechou" ou "perdeu". Você vê só os seus leads. Testa aí e me fala se respondeu certinho!');
@@ -640,6 +655,7 @@ async function handleInbound({ from, name, text, type }) {
     scheduleFollowups(lead); // respondeu: repescagem recomeça daqui
   }
   lead.history.push({ at: new Date().toISOString(), de: 'cliente', texto: (text || '').slice(0, 300) });
+  if (/atendente humano|atendimento humano|falar com (um )?(humano|agente|atendente|consultora|corretor)/.test(norm(text))) lead.pediuHumanoEm = new Date().toISOString();
 
   const faq = faqReply(text || '');
   if (faq && !isNew) { await sendText(from, faq); }
@@ -672,6 +688,15 @@ async function tick(now = new Date()) {
     for (const c of CONSULTORAS) if (!online.includes(c.id)) await sendTemplate(c.wa, TEMPLATES.checkin, [c.nome]);
   }
   for (const lead of Object.values(state.leads)) {
+    // Pediu atendente humano e ficou 5 min sem responder: encaminha já,
+    // mesmo com a qualificação incompleta (regra do Jean, 2026-12-11).
+    if (lead.status === 'em_qualificacao' && lead.humanRequestedAt && lead.lastInboundAt
+        && (now - new Date(lead.lastInboundAt)) >= 5 * 60000) {
+      const conv = state.conversations[normalizeWa(lead.phone)];
+      log('Humano + silêncio 5 min: encaminhando lead', lead.id);
+      await forwardLead(lead, conv, { motivo: 'pediu humano e ficou 5 min sem responder' });
+      continue;
+    }
     // SLA: lembrete 5 min, reatribuição 10 min sem OK
     if (lead.status === 'encaminhado' && !lead.sla.ackAt && lead.assignedAt) {
       const mins = (now - new Date(lead.assignedAt)) / 60000;
@@ -693,6 +718,12 @@ async function tick(now = new Date()) {
           await sendText(JEAN_COMERCIAL_NOVO, `Lead aguardando OK há ${Math.floor(mins)} min com ${atual.nome} e a outra consultora não fez check-in.`);
         }
       }
+    }
+    if (lead.status === 'em_qualificacao' && lead.pediuHumanoEm && (now - new Date(lead.lastInboundAt || lead.pediuHumanoEm)) / 60000 >= 5) {
+      const conv = state.conversations[normalizeWa(lead.phone)];
+      log('Pediu humano e silenciou 5 min, encaminhando lead', lead.id);
+      await forwardLead(lead, conv, { motivo: 'pediu humano' });
+      continue;
     }
     // repescagem
     if (lead.status === 'em_qualificacao') {
