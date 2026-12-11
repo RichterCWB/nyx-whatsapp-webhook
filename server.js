@@ -42,13 +42,14 @@ const TICK_MS = Number(process.env.TICK_MS || 30000);
 // Meta registra assim; a comparação abaixo normaliza os dois formatos.
 const CONSULTORAS = [
   { id: 'franciele', nome: 'Franciele', wa: '554188217730' },
-  { id: 'isabele', nome: 'Isabele', wa: '554599389197' },
+  { id: 'isabele', nome: 'Isabele', wa: '554187481107' }, // número do oi dela em 2026-12-11
 ];
 const SETORES = {
   administrativo: { nome: 'Administrativo e Reparos', wa: '554192115105' },
   financeiro: { nome: 'Financeiro', wa: '554135030439' },
 };
 const JEAN_COMERCIAL_NOVO = '554187174779';
+const JEAN_PESSOAL = '554198094997';
 
 const TEMPLATES = {
   novo_lead_consultora: 'novo_lead_corretora', // utilidade, botão "Recebido, vou chamar"
@@ -491,6 +492,14 @@ async function handleInbound({ from, name, text, type }) {
   const consultora = consultoraByWa(from);
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   if (setorByWa(from) || sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('apresentacao equipe')) {
+    const msg = (nome) => `Oi, ${nome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9. Sou a nova atendente do WhatsApp da empresa: recebo os clientes a qualquer hora, entendo o que procuram (prazo, valor, bairro, garantia), explico nosso modelo de consultoria e encaminho o lead validado para a consultora da vez, com tudo registrado. Recados de financeiro/administrativo eu direciono ao setor certo. Para receber meus encaminhamentos, é só manter essa conversa aberta e responder meu check-in das 9h. Qualquer dúvida, me chama por aqui!`;
+    await sendText(CONSULTORAS[0].wa, msg('Franciele'));
+    await sendText(CONSULTORAS[1].wa, msg('Isabele'));
+    await sendText(SETORES.financeiro.wa, msg('pessoal do Financeiro'));
+    await sendText(from, 'Apresentação enviada para Franciele, Isabele e Financeiro.');
+    return;
+  }
 
   const key = normalizeWa(from);
   const conv = state.conversations[key] || (state.conversations[key] = {
