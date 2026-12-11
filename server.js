@@ -1,9 +1,23 @@
-// Nyx / Jean — WhatsApp Cloud API webhook (Meta, direto, sem BSP)
-// Sem dependências externas: só Node.js nativo (http + crypto).
-// GET  /webhook  -> verificação da Meta (hub.challenge)
-// POST /webhook  -> recebe mensagens, valida assinatura, salva em leads.jsonl
-// GET  /health   -> checagem rápida
-// GET  /leads    -> lista os leads recebidos (JSON, uso interno)
+// Nyx / Jb9 Imóveis — WhatsApp Cloud API (Meta, direto, sem BSP)
+// Fase 1 (preservada): GET /webhook verificação, POST /webhook recebe e salva
+//   em leads.jsonl, GET /health, GET /leads, GET /privacy.
+// Fase 2: Júlia (pré-atendimento/consultoria Jb9) — triagem, qualificação,
+//   roleta Franciele/Isabele com check-in, SLA 5/10 min, repescagem,
+//   classificação ABC, cliente repetido, setores e recados para o Jean.
+// Sem dependências externas: só Node.js nativo (>=18, usa fetch global).
+//
+// Variáveis de ambiente:
+//   VERIFY_TOKEN        frase de verificação do webhook (Meta)
+//   APP_SECRET          valida assinatura X-Hub-Signature-256 (opcional)
+//   WHATSAPP_TOKEN      token (permanente) da Cloud API — sem ele, nada é
+//                       enviado de verdade; o servidor só registra e loga
+//   PHONE_NUMBER_ID     padrão 1490679134134494 (número corporativo Jb9)
+//   JULIA_ENABLED       "false" desliga respostas automáticas (só registra)
+//   DRY_RUN             "1" simula envios (grava na outbox do estado, sem rede)
+//   AUDIO_REPESCAGEM_URL link público do áudio curto da Júlia (repescagem +2h)
+//   AI_WEBHOOK_URL      gancho opcional de IA (POST JSON, espera {reply})
+//   STATE_FILE/LEADS_FILE caminhos alternativos (testes)
+// Nunca logar token/PIN/segredos.
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -11,22 +25,162 @@ const path = require('path');
 
 const PORT = process.env.PORT || 3000;
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN || '';
-const APP_SECRET = process.env.APP_SECRET || ''; // App Settings > Basic, só para validar assinatura
-const LEADS_FILE = path.join(__dirname, 'leads.jsonl');
+const APP_SECRET = process.env.APP_SECRET || '';
+const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || '';
+const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID || '1490679134134494';
+const GRAPH_VERSION = process.env.GRAPH_API_VERSION || 'v22.0';
+const JULIA_ENABLED = process.env.JULIA_ENABLED !== 'false';
+const DRY_RUN = process.env.DRY_RUN === '1';
+const AUDIO_REPESCAGEM_URL = process.env.AUDIO_REPESCAGEM_URL || '';
+const AI_WEBHOOK_URL = process.env.AI_WEBHOOK_URL || '';
+const EVENING_CUTOFF_HOUR = Number(process.env.EVENING_CUTOFF_HOUR || 21);
+const LEADS_FILE = process.env.LEADS_FILE || path.join(__dirname, 'leads.jsonl');
+const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'state.json');
+const TICK_MS = Number(process.env.TICK_MS || 30000);
+
+// Contatos Jb9 (vcf enviados pelo Jean, 2026-12-11). wa_id sem o 9 quando a
+// Meta registra assim; a comparação abaixo normaliza os dois formatos.
+const CONSULTORAS = [
+  { id: 'franciele', nome: 'Franciele', wa: '554188217730' },
+  { id: 'isabele', nome: 'Isabele', wa: '554599389197' },
+];
+const SETORES = {
+  administrativo: { nome: 'Administrativo e Reparos', wa: '554192115105' },
+  financeiro: { nome: 'Financeiro', wa: '554135030439' },
+};
+const JEAN_COMERCIAL_NOVO = '554187174779';
+
+const TEMPLATES = {
+  novo_lead_consultora: 'novo_lead_corretora', // utilidade, botão "Recebido, vou chamar"
+  checkin: 'inicio_atendimento_dia',           // utilidade, botão "Oi, estou online"
+  repescagem_dia3: 'repescagem_dia3',          // marketing
+  repescagem_dia7: 'repescagem_dia7',          // marketing
+  repescagem_dia14: 'repescagem_dia14',        // marketing
+};
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
-function verifySignature(rawBody, signature) {
-  if (!APP_SECRET) return true; // sem app secret configurado: aceita (só para teste local)
-  if (!signature || !signature.startsWith('sha256=')) return false;
-  const expected = 'sha256=' + crypto.createHmac('sha256', APP_SECRET).update(rawBody).digest('hex');
-  const a = Buffer.from(expected);
-  const b = Buffer.from(signature);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+// ---------- utilidades ----------
+function normalizeWa(wa) {
+  // 55 + DDD + número; remove o 9 inicial de celular para comparar formatos
+  const d = String(wa || '').replace(/\D/g, '');
+  const m = d.match(/^55(\d{2})9(\d{8})$/);
+  return m ? `55${m[1]}${m[2]}` : d;
+}
+function sameWa(a, b) { return normalizeWa(a) === normalizeWa(b); }
+function consultoraByWa(wa) { return CONSULTORAS.find((c) => sameWa(c.wa, wa)) || null; }
+function setorByWa(wa) {
+  return Object.entries(SETORES).find(([, s]) => sameWa(s.wa, wa))?.[0] || null;
+}
+function spParts(date = new Date()) {
+  const p = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'short',
+  }).formatToParts(date);
+  const o = {}; for (const x of p) o[x.type] = x.value;
+  return { date: `${o.year}-${o.month}-${o.day}`, hour: Number(o.hour) % 24, minute: Number(o.minute), weekday: o.weekday };
+}
+function horaSP(date = new Date()) {
+  return new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' }).format(date);
+}
+const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+// ---------- estado persistente ----------
+// ATENÇÃO: no Railway o disco é efêmero — state.json/leads.jsonl somem em
+// redeploy. A planilha "Leads Jb9 — Pré-atendimento" é o banco durável;
+// este estado é a memória operacional (conversas, roleta, SLA, follow-ups).
+let state = loadState();
+function emptyState() {
+  return {
+    version: 2, conversations: {}, leads: {}, processedMessageIds: [],
+    roleta: { nextIndex: 0, lastAssigned: null },
+    checkins: {}, checkinSent: {}, checkinReminded: {},
+    outbox: [], recados: [], sectorRoutings: [],
+  };
+}
+function loadState() {
+  try {
+    if (fs.existsSync(STATE_FILE)) return { ...emptyState(), ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) };
+  } catch (e) { log('Estado ilegível, começando vazio:', e.message); }
+  return emptyState();
+}
+let saveTimer = null;
+function saveState() {
+  // escrita atômica: tmp + rename
+  try {
+    const tmp = STATE_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) { log('Erro ao salvar estado:', e.message); }
+}
+function saveStateSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveState, 50); }
+
+// ---------- envio Cloud API ----------
+async function graphSend(payload, meta) {
+  const record = { at: new Date().toISOString(), to: payload.to, kind: meta.kind, detail: meta.detail, status: 'pending' };
+  if (DRY_RUN) {
+    record.status = 'dry_run';
+    state.outbox.push(record); trimOutbox(); saveStateSoon();
+    log('[dry-run] envio simulado:', meta.kind, 'para', payload.to, '-', meta.detail);
+    return { ok: true, dryRun: true };
+  }
+  if (!WHATSAPP_TOKEN) {
+    record.status = 'skipped_no_token';
+    state.outbox.push(record); trimOutbox(); saveStateSoon();
+    log('Envio ignorado (WHATSAPP_TOKEN não configurado):', meta.kind, 'para', payload.to);
+    return { ok: false, reason: 'no_token' };
+  }
+  try {
+    const res = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${PHONE_NUMBER_ID}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    record.status = res.ok ? 'sent' : `error_${res.status}`;
+    if (!res.ok) log('Erro Meta ao enviar', meta.kind, res.status, JSON.stringify(data?.error || {}).slice(0, 300));
+    state.outbox.push(record); trimOutbox(); saveStateSoon();
+    return { ok: res.ok, data };
+  } catch (e) {
+    record.status = 'network_error';
+    state.outbox.push(record); trimOutbox(); saveStateSoon();
+    log('Erro de rede ao enviar:', e.message);
+    return { ok: false, reason: e.message };
+  }
+}
+function trimOutbox() { if (state.outbox.length > 500) state.outbox = state.outbox.slice(-500); }
+
+function sendText(to, body) {
+  return graphSend(
+    { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { body, preview_url: false } },
+    { kind: 'text', detail: body.slice(0, 400) },
+  );
+}
+function sendTemplate(to, name, params = [], language = 'pt_BR') {
+  const components = params.length
+    ? [{ type: 'body', parameters: params.map((p) => ({ type: 'text', text: String(p) })) }]
+    : [];
+  return graphSend(
+    { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'template', template: { name, language: { code: language }, components } },
+    { kind: 'template', detail: `${name}(${params.join(', ')})` },
+  );
+}
+function sendAudio(to, link) {
+  return graphSend(
+    { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'audio', audio: { link } },
+    { kind: 'audio', detail: link },
+  );
 }
 
+// ---------- leads.jsonl (Fase 1) ----------
+function verifySignature(rawBody, signature) {
+  if (!APP_SECRET) return true;
+  if (!signature || !signature.startsWith('sha256=')) return false;
+  const expected = 'sha256=' + crypto.createHmac('sha256', APP_SECRET).update(rawBody).digest('hex');
+  const a = Buffer.from(expected); const b = Buffer.from(signature);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 function saveLead(lead) {
-  // Deduplica por id da mensagem da Meta
   try {
     if (fs.existsSync(LEADS_FILE)) {
       const existing = fs.readFileSync(LEADS_FILE, 'utf8');
@@ -37,10 +191,502 @@ function saveLead(lead) {
   } catch (e) { log('Erro ao salvar lead:', e.message); return false; }
 }
 
+// ---------- extração de dados da conversa ----------
+function extractData(text, data = {}) {
+  const t = norm(text);
+  const code = String(text || '').toUpperCase().match(/\b(CA|AP|PT|SO|TE)\d{5}\b/);
+  if (code) data.imovel = code[0];
+  const link = String(text || '').match(/https?:\/\/\S+/);
+  if (link) data.link = link[0];
+  if (/\b(alugar|locacao|aluguel)\b/.test(t)) data.tipo = 'locacao';
+  if (/\b(comprar|compra|venda|financiar|financiamento)\b/.test(t) && !/aluguel/.test(t)) data.tipo = data.tipo || 'venda';
+  // valor: "5 mil", "4,5 mil", "R$ 4.400", "4400"
+  let m = t.match(/(\d+(?:[.,]\d+)?)\s*mil\b/);
+  if (m) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000);
+  else if ((m = t.match(/r\$\s*([\d.]+(?:,\d{2})?)/))) data.valor = Math.round(parseFloat(m[1].replace(/\./g, '').replace(',', '.')));
+  // prazo para mudar (dias)
+  if (/\b(hoje|amanha|imediato|urgente|o quanto antes)\b/.test(t)) data.prazoDias = 1;
+  else if ((m = t.match(/(\d+)\s*dias?\b/))) data.prazoDias = Number(m[1]);
+  else if ((m = t.match(/(\d+)\s*semanas?\b/))) data.prazoDias = Number(m[1]) * 7;
+  else if (/\b(essa|esta|proxima) semana\b/.test(t)) data.prazoDias = 7;
+  else if ((m = t.match(/(\d+)\s*mes(?:es)?\b/))) data.prazoDias = Number(m[1]) * 30;
+  else if (/\b(esse|este|proximo) mes\b|dentro do mes\b/.test(t)) data.prazoDias = 30;
+  else if (/sem pressa|mais pra frente|so pesquisando/.test(t)) data.prazoDias = 60;
+  if (/caucao/.test(t)) data.garantia = 'caucao';
+  else if (/seguro.?fianca|seguro fianca/.test(t)) data.garantia = 'seguro-fianca';
+  else if (/fiador/.test(t)) data.garantia = 'fiador';
+  else if (/capitalizacao/.test(t)) data.garantia = 'titulo-capitalizacao';
+  const email = String(text || '').match(/[\w.+-]+@[\w-]+\.[\w.]+/);
+  if (email) data.email = email[0];
+  return data;
+}
+
+// ABC modelo inicial (Jean 2026-12-11, ajustar com a prática):
+// A: R$5 mil+ e mudança em até 1 semana · B: R$5 mil+ dentro do mês, ou
+// R$3-5 mil com prazo curto · C: resto / garantia incompatível sem abertura.
+function classifyABC(data) {
+  const valor = data.teto || data.valor || 0;
+  const prazo = data.prazoDias ?? 999;
+  if ((data.garantia === 'fiador' || data.garantia === 'titulo-capitalizacao') && !data.aberturaCaucao) return 'C';
+  if (valor >= 5000 && prazo <= 7) return 'A';
+  if (valor >= 5000 && prazo <= 30) return 'B';
+  if (valor >= 3000 && prazo <= 14) return 'B';
+  return 'C';
+}
+
+// ---------- triagem por regras ----------
+function triage(text) {
+  const t = norm(text);
+  if (/\b(parar|pare|sair|remover|nao quero mais|nao me chama|descadastrar)\b/.test(t)) return 'optout';
+  if (/\b(falar com o jean|falar com jean|com o dono|proprietario da imobiliaria|recado (para|pro) (o )?jean)\b/.test(t)) return 'recado_jean';
+  const financeiro = /\b(boleto|segunda via|2a via|pagamento|pagar|atraso|atrasado|repasse|comprovante|financeiro|quando (vou|vai) receber|receber o aluguel|fatura|deposito|pix)\b/.test(t);
+  const administrativo = /\b(reparo|manutencao|vazamento|quebrou|conserto|renovacao|rescisao|administrativo|vistoria de saida|entrega de chaves)\b/.test(t);
+  const leadForte = /\b(quero alugar|quero comprar|tenho interesse|mais informacoes|quero visitar|vi (esse|este|o) (imovel|anuncio))\b/.test(t)
+    || /\b(CA|AP|PT|SO|TE)\d{5}\b/i.test(text || '') || /https?:\/\//.test(text || '');
+  const lead = leadForte || /\b(alugar|comprar|imovel|apartamento|casa|studio|sobrado|visita|anuncio|portal)\b/.test(t);
+  // assunto de setor ganha de menção genérica a imóvel ("aluguel da casa grande")
+  if (financeiro && !leadForte) return 'financeiro';
+  if (administrativo && !leadForte) return 'administrativo';
+  if (lead) return 'lead';
+  if (financeiro) return 'financeiro';
+  if (administrativo) return 'administrativo';
+  return 'desconhecido';
+}
+
+// FAQ do roteiro aprovado — responde e continua a qualificação.
+// Nunca endereço completo; caução sem afirmar dupla garantia (falar reserva).
+function faqReply(text) {
+  const t = norm(text);
+  if (/endereco (completo|exato)|qual (e )?o endereco|numero da (casa|rua)/.test(t))
+    return 'O endereço completo a consultora libera na indução à visita, depois de validar seu cadastro (normalmente pedimos o CPF para uma pré-análise). Por aqui eu te passo bairro e referências gerais, tá?';
+  if (/seguro.?fianca|como funciona o seguro/.test(t))
+    return 'No seguro-fiança a gente pega os dados de quem vai assinar o contrato e envia para a corretora de seguros que nos atende, que simula em todas as seguradoras (Porto Seguro, Too, Potencial e Tokio Marine). A que aprovar com o menor valor é a que informamos e contratamos, a cobertura é praticamente a mesma. O valor é mensal, cobrado junto com o aluguel, 30 dias depois da entrada.';
+  if (/caucao|garantia/.test(t) && /como|quanto|funciona|valor/.test(t))
+    return 'Nosso foco é caução: são 3 aluguéis brutos, e pode parcelar no cartão em até 12x (juros da maquininha por conta do cliente). Funciona assim: reserva de 50% do aluguel para segurar o imóvel, na assinatura os outros 50% e os 3 cauções, e o próximo aluguel só vence 30 dias depois da entrada. Fora isso, só a vistoria (15% do valor da proposta aceita), sem outras taxas.';
+  if (/iptu/.test(t))
+    return 'O IPTU a gente cobra em 12 avos por mês, junto com o aluguel: soma o total do ano e divide em 12, e repassa ao proprietário junto com o repasse dele.';
+  if (/condominio/.test(t) && /como|quem paga|funciona/.test(t))
+    return 'O condomínio você paga a fatura e manda a fatura paga para nós; no mês seguinte descontamos do aluguel os valores que por lei não são do inquilino, como fundo de obra e fundo de reserva.';
+  if (/taxa|fci|custo|quanto custa (para )?entrar/.test(t))
+    return 'Sem taxas escondidas: só reserva, restante do primeiro aluguel, caução e vistoria (15% da proposta aceita). Não cobramos FCI nem outras taxas.';
+  if (/documento|analise|aprovacao|cpf|renda/.test(t))
+    return 'A análise é caso a caso: pedimos o CPF de quem vai estar no contrato e a comprovação de renda do jeito que você tiver (holerite, pró-labore, movimentação bancária). Dá até para deixar o crédito pré-aprovado antes de achar o imóvel. Assinatura é online, pela D4Sign, e nosso processo é rápido: com imóvel liberado e proprietário ágil, já colocamos inquilino em até 48h.';
+  if (/visita|visitar|agendar/.test(t) && /como|quando|pode/.test(t))
+    return 'Quem agenda a visita é a consultora, porque a maioria das chaves fica com o proprietário. Eu já deixo sua disponibilidade registrada para ela te chamar com os horários.';
+  return null;
+}
+
+// Gancho de IA opcional: se AI_WEBHOOK_URL estiver configurado, a conversa
+// pode ser respondida por um serviço externo ({reply}); sem ele, regras.
+async function aiHook(context) {
+  if (!AI_WEBHOOK_URL) return null;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch(AI_WEBHOOK_URL, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(context), signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    const data = await res.json().catch(() => ({}));
+    return typeof data.reply === 'string' && data.reply.trim() ? data.reply.trim() : null;
+  } catch (e) { log('AI hook falhou:', e.message); return null; }
+}
+
+// ---------- roleta / check-in ----------
+function checkedInToday(now = new Date()) {
+  const day = spParts(now).date;
+  const today = state.checkins[day] || {};
+  return CONSULTORAS.filter((c) => today[c.id]);
+}
+function pickConsultora(now = new Date()) {
+  const online = checkedInToday(now);
+  if (!online.length) return null; // roleta só entre quem fez check-in
+  for (let i = 0; i < CONSULTORAS.length; i++) {
+    const idx = (state.roleta.nextIndex + i) % CONSULTORAS.length;
+    if (online.some((c) => c.id === CONSULTORAS[idx].id)) {
+      state.roleta.nextIndex = (idx + 1) % CONSULTORAS.length;
+      state.roleta.lastAssigned = CONSULTORAS[idx].id;
+      return CONSULTORAS[idx];
+    }
+  }
+  return online[0];
+}
+function otherConsultora(id) { return CONSULTORAS.find((c) => c.id !== id); }
+function consultoraById(id) { return CONSULTORAS.find((c) => c.id === id); }
+
+// ---------- leads ----------
+function newLead(phone, name, data, origem = 'whatsapp') {
+  const id = 'lead-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+  const lead = {
+    id, phone, name: name || null, origem, data: { ...data },
+    status: 'em_qualificacao', consultora: null, assignedAt: null,
+    createdAt: new Date().toISOString(), lastInboundAt: new Date().toISOString(),
+    abc: null, sla: { remindedAt: null, ackAt: null, reassignments: [] },
+    followups: [], history: [],
+  };
+  state.leads[id] = lead;
+  scheduleFollowups(lead);
+  return lead;
+}
+function findOpenLeadByPhone(phone) {
+  return Object.values(state.leads)
+    .filter((l) => sameWa(l.phone, phone) && !['encerrado', 'optout'].includes(l.status))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] || null;
+}
+function scheduleFollowups(lead) {
+  // Repescagem a partir da última mensagem do cliente; cancelada se ele
+  // responder, pedir para parar ou o lead for encaminhado (consultora assume).
+  const base = Date.now();
+  lead.followups = [
+    { kind: 'audio_2h', at: new Date(base + 2 * 3600e3).toISOString(), sentAt: null },
+    { kind: 'texto_24h', at: new Date(base + 20 * 3600e3).toISOString(), sentAt: null }, // próximo dia, dentro das 24h
+    { kind: 'template_dia3', at: new Date(base + 3 * 86400e3).toISOString(), sentAt: null },
+    { kind: 'template_dia7', at: new Date(base + 7 * 86400e3).toISOString(), sentAt: null },
+    { kind: 'template_dia14', at: new Date(base + 14 * 86400e3).toISOString(), sentAt: null },
+  ];
+}
+function leadSummary(lead) {
+  const d = lead.data;
+  const linhas = [
+    `Lead ${lead.abc ? `[${lead.abc}] ` : ''}${d.imovel || ''} — ${d.tipo === 'venda' ? 'compra' : 'locação'}`,
+    `Nome: ${lead.name || 'não informado'}`,
+    `WhatsApp: +${lead.phone} (https://wa.me/${lead.phone})`,
+    d.email ? `E-mail: ${d.email}` : null,
+    d.link ? `Link: ${d.link}` : null,
+    d.valor ? `Valor anunciado/referência: R$ ${d.valor.toLocaleString('pt-BR')}` : null,
+    d.teto ? `Teto de gasto: R$ ${d.teto.toLocaleString('pt-BR')}` : null,
+    d.prazoDias != null ? `Prazo para mudar: ~${d.prazoDias} dia(s)` : null,
+    d.imprescindivel ? `Imprescindível: ${d.imprescindivel}` : null,
+    d.garantia ? `Garantia (ideia do cliente): ${d.garantia}` : null,
+    d.disponibilidade ? `Disponibilidade p/ visita: ${d.disponibilidade}` : null,
+    `Origem: ${lead.origem} · chegou ${new Date(lead.createdAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`,
+  ].filter(Boolean);
+  return linhas.join('\n');
+}
+
+async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'roleta' } = {}) {
+  lead.abc = classifyABC(lead.data);
+  const consultora = consultoraForcada || pickConsultora();
+  if (!consultora) {
+    lead.status = 'aguardando_consultora_online';
+    saveStateSoon();
+    await sendText(lead.phone, 'Perfeito, já deixei tudo registrado aqui. Nossa consultora te chama no primeiro horário para dar sequência e agendar a visita, tá?');
+    log('Lead aguardando consultora online:', lead.id);
+    return null;
+  }
+  lead.consultora = consultora.id;
+  lead.assignedAt = new Date().toISOString();
+  lead.status = 'encaminhado';
+  lead.sla = { remindedAt: null, ackAt: null, reassignments: lead.sla?.reassignments || [] };
+  lead.followups = lead.followups.map((f) => ({ ...f, cancelled: true }));
+  if (conv) conv.stage = 'encaminhado';
+  saveStateSoon();
+  // Aviso curto à consultora (modelo utilidade + botão OK abre janela 24h;
+  // detalhes completos vão em texto livre depois do OK dela)
+  await sendTemplate(consultora.wa, TEMPLATES.novo_lead_consultora,
+    [consultora.nome, lead.name || 'cliente', lead.data.imovel || 'imóvel de interesse']);
+  // Aviso ao Jean no Comercial Novo: só quem + hora
+  await sendText(JEAN_COMERCIAL_NOVO, `Lead encaminhado para ${consultora.nome} às ${horaSP()}.`);
+  const { hour } = spParts();
+  const foraHorario = hour >= EVENING_CUTOFF_HOUR || hour < 9;
+  await sendText(lead.phone, foraHorario
+    ? `Pronto! Passei seu atendimento para a nossa consultora ${consultora.nome}, com tudo que conversamos. Ela te chama amanhã no primeiro horário para dar sequência e agendar a visita.`
+    : `Pronto! Passei seu atendimento para a nossa consultora ${consultora.nome}, com tudo que conversamos. Ela já te chama por aqui para dar sequência e agendar a visita.`);
+  log('Lead encaminhado:', lead.id, '->', consultora.nome, `(${motivo})`, 'ABC', lead.abc);
+  return consultora;
+}
+
+// ---------- qualificação (Júlia) ----------
+function nextQuestion(lead) {
+  const d = lead.data;
+  if (d.tipo === 'venda') {
+    if (d.prazoDias == null) return { stage: 'prazo', text: 'Para eu te ajudar do melhor jeito: você tem prazo para comprar, ou está pesquisando com calma?' };
+    if (!d.formaPagamento) return { stage: 'forma_pagamento', text: 'E a compra seria à vista ou financiada? Se for financiamento, a gente já pode deixar sua análise pré-aprovada.' };
+    return null;
+  }
+  if (d.prazoDias == null) return { stage: 'prazo', text: 'Me conta: até quando você precisa se mudar?' };
+  if (!d.teto) return { stage: 'teto', text: 'E até quanto você quer gastar de aluguel por mês, para eu só te mostrar o que cabe no seu bolso?' };
+  if (!d.imprescindivel) return { stage: 'imprescindivel', text: 'O que é imprescindível para você nesse imóvel? Quartos, vagas, bairro, alguma particularidade que não pode faltar?' };
+  if (!d.garantia) return { stage: 'garantia', text: 'A gente trabalha num modelo de consultoria, então preciso entender seu momento para te indicar o imóvel certo. Me conta, qual é a tua ideia em termos de garantia?' };
+  if (!d.disponibilidade) return { stage: 'disponibilidade', text: 'Quais os melhores dias e horários para você visitar? Tento puxar para o quanto antes.' };
+  return null;
+}
+
+async function handleLeadMessage(conv, lead, text) {
+  const d = lead.data;
+  const t = norm(text);
+  // respostas conforme a pergunta anterior
+  if (conv.stage === 'teto' && d.valor && !d.teto) { d.teto = d.valor; }
+  if (conv.stage === 'imprescindivel' && !d.imprescindivel && text.trim().length > 2) d.imprescindivel = text.trim().slice(0, 200);
+  if (conv.stage === 'disponibilidade' && !d.disponibilidade) d.disponibilidade = text.trim().slice(0, 200);
+  if (conv.stage === 'forma_pagamento' && !d.formaPagamento) d.formaPagamento = text.trim().slice(0, 100);
+  if ((d.garantia === 'fiador' || d.garantia === 'titulo-capitalizacao') && !d.aberturaCaucao && !d.garantiaChecada) {
+    d.garantiaChecada = true;
+    conv.stage = 'abertura_caucao';
+    await sendText(lead.phone, 'Entendi. Hoje nosso foco é caução (3 aluguéis brutos, parcelável no cartão em até 12x) e também atendemos seguro-fiança; fiador e título de capitalização a gente não trabalha. Você teria condições de fazer caução ou seguro-fiança?');
+    saveStateSoon();
+    return;
+  }
+  if (conv.stage === 'abertura_caucao') {
+    if (/\b(sim|consigo|posso|tenho|ok|pode)\b/.test(t)) { d.aberturaCaucao = true; }
+    else if (/\b(nao|sem condicoes)\b/.test(t)) { d.aberturaCaucao = false; }
+  }
+  const querEncaminhar = /\b(pode encaminhar|pode passar|quero visitar|agenda|me chama|falar com (a )?consultora|falar com (o )?corretor)\b/.test(t);
+  const q = nextQuestion(lead);
+  if (!q || querEncaminhar) {
+    // explica o modelo antes de encaminhar (se ainda não explicou)
+    if (!d.modeloExplicado && d.tipo !== 'venda') {
+      d.modeloExplicado = true;
+      await sendText(lead.phone, 'Só para você saber como trabalhamos: reserva de 50% do aluguel para segurar o imóvel, na assinatura os outros 50% e os 3 cauções, e o próximo aluguel só 30 dias depois da entrada. Sem outras taxas além da vistoria. Se esse imóvel não for o ideal, pode me mandar links de outros, até de outras imobiliárias, que a gente tenta trazer para você.');
+    }
+    await forwardLead(lead, conv);
+    return;
+  }
+  conv.stage = q.stage;
+  await sendText(lead.phone, q.text);
+  saveStateSoon();
+}
+
+// ---------- mensagens de consultoras (check-in / OK do lead) ----------
+async function handleConsultoraMessage(consultora, text) {
+  const t = norm(text);
+  const day = spParts().date;
+  if (/estou online|oi,? estou|check.?in/.test(t)) {
+    state.checkins[day] = state.checkins[day] || {};
+    state.checkins[day][consultora.id] = new Date().toISOString();
+    saveStateSoon();
+    await sendText(consultora.wa, `Bom dia, ${consultora.nome}! Check-in registrado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
+    log('Check-in:', consultora.nome);
+    // leads que estavam aguardando consultora online entram na roleta agora
+    for (const lead of Object.values(state.leads)) {
+      if (lead.status === 'aguardando_consultora_online') {
+        const conv = state.conversations[normalizeWa(lead.phone)];
+        await forwardLead(lead, conv, { motivo: 'check-in' });
+      }
+    }
+    return;
+  }
+  if (/recebido|vou chamar|^ok\b/.test(t)) {
+    const lead = Object.values(state.leads)
+      .filter((l) => l.consultora === consultora.id && l.status === 'encaminhado' && !l.sla.ackAt)
+      .sort((a, b) => b.assignedAt.localeCompare(a.assignedAt))[0];
+    if (lead) {
+      lead.sla.ackAt = new Date().toISOString();
+      lead.sla.atendimentoMin = Math.round((Date.now() - new Date(lead.assignedAt)) / 60000);
+      saveStateSoon();
+      await sendText(consultora.wa, 'Perfeito, aqui vão os detalhes completos:\n\n' + leadSummary(lead));
+      log('OK da consultora:', consultora.nome, 'lead', lead.id, lead.sla.atendimentoMin, 'min');
+    } else {
+      await sendText(consultora.wa, 'Recebido! No momento não há lead aguardando seu OK por aqui.');
+    }
+    return;
+  }
+  log('Mensagem de consultora (sem ação automática):', consultora.nome, text?.slice(0, 80));
+}
+
+// ---------- entrada principal ----------
+async function handleInbound({ from, name, text, type }) {
+  if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
+  const consultora = consultoraByWa(from);
+  if (consultora) return handleConsultoraMessage(consultora, text || '');
+  if (setorByWa(from) || sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+
+  const key = normalizeWa(from);
+  const conv = state.conversations[key] || (state.conversations[key] = {
+    phone: from, name: name || null, stage: 'novo', leadId: null,
+    firstAt: new Date().toISOString(), optOut: false,
+  });
+  if (name) conv.name = name;
+  conv.lastInboundAt = new Date().toISOString();
+
+  const kind = triage(text || '');
+  const existing = findOpenLeadByPhone(from);
+
+  if (kind === 'optout') {
+    conv.optOut = true; conv.stage = 'optout';
+    if (existing) { existing.status = 'optout'; existing.followups = existing.followups.map((f) => ({ ...f, cancelled: true })); }
+    saveStateSoon();
+    await sendText(from, 'Tudo bem, não te chamo mais por aqui. Se precisar de imóvel no futuro, é só me chamar. Obrigada!');
+    return;
+  }
+  if (conv.optOut && kind !== 'lead') return;
+
+  if (kind === 'financeiro' || kind === 'administrativo') {
+    const setor = SETORES[kind];
+    state.sectorRoutings.push({ at: new Date().toISOString(), setor: kind, from, name: conv.name, text });
+    saveStateSoon();
+    await sendText(from, `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Isso é com o nosso ${setor.nome}, já passei seu recado para eles com seu telefone. Se preferir chamar direto: https://wa.me/${setor.wa}`);
+    await sendText(setor.wa, `Recado do WhatsApp da empresa (${kind}):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
+    log('Triagem ->', kind, from);
+    return;
+  }
+  if (kind === 'recado_jean') {
+    state.recados.push({ at: new Date().toISOString(), from, name: conv.name, text });
+    saveStateSoon();
+    await sendText(from, 'Claro! Anotei seu recado e já encaminhei para o Jean. Ele te retorna por aqui.');
+    await sendText(JEAN_COMERCIAL_NOVO, `Recado para você (WhatsApp da empresa):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
+    log('Recado para Jean de', from);
+    return;
+  }
+
+  // cliente repetido: já encaminhado e chamando de novo (outro imóvel/canal)
+  if (existing && existing.status === 'encaminhado' && existing.consultora) {
+    const d = extractData(text || '', {});
+    const outroImovel = d.imovel && existing.data.imovel && d.imovel !== existing.data.imovel;
+    if (conv.stage === 'aguardando_escolha_consultora') {
+      const t = norm(text);
+      const atual = consultoraById(existing.consultora);
+      if (/\b(outra|trocar|mudar|prefiro outra)\b/.test(t)) {
+        const nova = otherConsultora(existing.consultora);
+        existing.history.push({ at: new Date().toISOString(), evento: `cliente pediu outra consultora: ${atual.nome} -> ${nova.nome}` });
+        conv.stage = 'encaminhado';
+        await forwardLead(existing, conv, { consultoraForcada: nova, motivo: 'cliente pediu outra consultora' });
+      } else {
+        conv.stage = 'encaminhado';
+        await sendText(from, `Combinado, já pedi para a ${atual.nome} te retornar.`);
+        await sendText(atual.wa, `Cliente ${existing.name || ''} (+${from}) chamou de novo no WhatsApp da empresa e pediu seu retorno. Lead ${existing.data.imovel || ''}.`);
+      }
+      saveStateSoon();
+      return;
+    }
+    if (outroImovel || kind === 'lead') {
+      const atual = consultoraById(existing.consultora);
+      if (d.imovel) existing.data.imovelExtra = d.imovel;
+      conv.stage = 'aguardando_escolha_consultora';
+      saveStateSoon();
+      await sendText(from, `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Vi aqui que você já está sendo atendido pela nossa consultora ${atual.nome}. Quer que eu peça para ela te retornar, ou prefere que outra consultora assuma seu atendimento?`);
+      log('Cliente repetido:', from, 'consultora atual', atual.nome);
+      return;
+    }
+  }
+
+  // lead novo ou em qualificação
+  let lead = existing && existing.status !== 'encaminhado' ? existing : null;
+  const isNew = !lead;
+  if (isNew) {
+    lead = newLead(from, conv.name, extractData(text || '', {}));
+    conv.leadId = lead.id;
+    conv.stage = 'novo';
+  } else {
+    extractData(text || '', lead.data);
+    lead.lastInboundAt = new Date().toISOString();
+    scheduleFollowups(lead); // respondeu: repescagem recomeça daqui
+  }
+  lead.history.push({ at: new Date().toISOString(), de: 'cliente', texto: (text || '').slice(0, 300) });
+
+  const faq = faqReply(text || '');
+  if (faq && !isNew) { await sendText(from, faq); }
+  if (isNew) {
+    const primeiroNome = conv.name ? ', ' + conv.name.split(' ')[0] : '';
+    const imovelTxt = lead.data.imovel ? ` sobre o imóvel ${lead.data.imovel}` : '';
+    await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis. Vi seu interesse${imovelTxt} e vou te ajudar a entender se ele é o ideal para você.`);
+    if (faq) await sendText(from, faq);
+  }
+  // gancho de IA pode assumir a conversa de qualificação, se configurado
+  const aiReply = await aiHook({ phone: from, name: conv.name, text, lead: { data: lead.data, status: lead.status }, stage: conv.stage });
+  if (aiReply) { await sendText(from, aiReply); saveStateSoon(); return; }
+  await handleLeadMessage(conv, lead, text || '');
+  saveStateSoon();
+}
+
+// ---------- agendador: check-in, SLA, repescagem ----------
+async function tick(now = new Date()) {
+  if (!JULIA_ENABLED) return;
+  const { date, hour, minute, weekday } = spParts(now);
+  const diaUtil = !['Sat', 'Sun'].includes(weekday);
+  // check-in 9h / lembrete 9h15 (dias úteis)
+  if (diaUtil && hour === 9 && minute < 15 && state.checkinSent[date] !== true) {
+    state.checkinSent[date] = true; saveStateSoon();
+    for (const c of CONSULTORAS) await sendTemplate(c.wa, TEMPLATES.checkin, [c.nome]);
+  }
+  if (diaUtil && hour === 9 && minute >= 15 && state.checkinReminded[date] !== true) {
+    state.checkinReminded[date] = true; saveStateSoon();
+    const online = checkedInToday(now).map((c) => c.id);
+    for (const c of CONSULTORAS) if (!online.includes(c.id)) await sendTemplate(c.wa, TEMPLATES.checkin, [c.nome]);
+  }
+  for (const lead of Object.values(state.leads)) {
+    // SLA: lembrete 5 min, reatribuição 10 min sem OK
+    if (lead.status === 'encaminhado' && !lead.sla.ackAt && lead.assignedAt) {
+      const mins = (now - new Date(lead.assignedAt)) / 60000;
+      const atual = consultoraById(lead.consultora);
+      if (mins >= 5 && !lead.sla.remindedAt && atual) {
+        lead.sla.remindedAt = now.toISOString(); saveStateSoon();
+        await sendText(atual.wa, `Lembrete: o lead ${lead.name || ''} (${lead.data.imovel || 'imóvel'}) está aguardando seu OK há ${Math.floor(mins)} min. Toque em "Recebido, vou chamar" para receber os detalhes.`);
+      }
+      if (mins >= 10 && atual) {
+        const outra = otherConsultora(lead.consultora);
+        const outraOnline = checkedInToday(now).some((c) => c.id === outra.id);
+        if (outraOnline) {
+          lead.sla.reassignments.push({ at: now.toISOString(), de: atual.id, para: outra.id, motivo: 'sem OK em 10 min' });
+          const conv = state.conversations[normalizeWa(lead.phone)];
+          log('SLA: reatribuindo lead', lead.id, atual.nome, '->', outra.nome);
+          await forwardLead(lead, conv, { consultoraForcada: outra, motivo: 'SLA 10 min' });
+        } else if (!lead.sla.escalatedAt) {
+          lead.sla.escalatedAt = now.toISOString(); saveStateSoon();
+          await sendText(JEAN_COMERCIAL_NOVO, `Lead aguardando OK há ${Math.floor(mins)} min com ${atual.nome} e a outra consultora não fez check-in.`);
+        }
+      }
+    }
+    // repescagem
+    if (lead.status === 'em_qualificacao') {
+      for (const f of lead.followups) {
+        if (f.sentAt || f.cancelled || new Date(f.at) > now) continue;
+        f.sentAt = now.toISOString(); saveStateSoon();
+        const nome = lead.name ? lead.name.split(' ')[0] : 'tudo bem';
+        if (f.kind === 'audio_2h') {
+          if (AUDIO_REPESCAGEM_URL) await sendAudio(lead.phone, AUDIO_REPESCAGEM_URL);
+          await sendText(lead.phone, `Oi, ${nome}! Ficou alguma dúvida sobre o imóvel${lead.data.imovel ? ' ' + lead.data.imovel : ''}? Me conta o que você procura que eu te ajudo a achar o ideal.`);
+        } else if (f.kind === 'texto_24h') {
+          await sendText(lead.phone, `Oi, ${nome}! Passando para saber se você ainda está buscando imóvel. Se esse não for o ideal, me diz bairro e valor que eu procuro outras opções para você, inclusive no nosso site.`);
+        } else if (f.kind === 'template_dia3') {
+          await sendTemplate(lead.phone, TEMPLATES.repescagem_dia3, [nome, lead.data.imovel || 'imóvel de interesse']);
+        } else if (f.kind === 'template_dia7') {
+          await sendTemplate(lead.phone, TEMPLATES.repescagem_dia7, [nome, lead.data.tipo === 'venda' ? 'comprar' : 'alugar']);
+        } else if (f.kind === 'template_dia14') {
+          await sendTemplate(lead.phone, TEMPLATES.repescagem_dia14, [nome]);
+          lead.status = 'sem_resposta_arquivado';
+        }
+        log('Repescagem', f.kind, 'lead', lead.id);
+      }
+    }
+  }
+  saveStateSoon();
+}
+
+// ---------- HTTP ----------
+function statusSummary() {
+  const leads = Object.values(state.leads);
+  const byStatus = {};
+  for (const l of leads) byStatus[l.status] = (byStatus[l.status] || 0) + 1;
+  const day = spParts().date;
+  return {
+    ok: true,
+    fase: 2,
+    julia_enabled: JULIA_ENABLED,
+    dry_run: DRY_RUN,
+    whatsapp_token_configured: !!WHATSAPP_TOKEN, // nunca expor o valor
+    phone_number_id: PHONE_NUMBER_ID,
+    audio_repescagem_configured: !!AUDIO_REPESCAGEM_URL,
+    ai_hook_configured: !!AI_WEBHOOK_URL,
+    templates: TEMPLATES,
+    consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id] })),
+    roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
+    leads_total: leads.length,
+    leads_por_status: byStatus,
+    conversas: Object.keys(state.conversations).length,
+    recados_jean: state.recados.length,
+    triagens_setor: state.sectorRoutings.length,
+    sla_aguardando_ok: leads.filter((l) => l.status === 'encaminhado' && !l.sla.ackAt).length,
+    followups_pendentes: leads.reduce((n, l) => n + l.followups.filter((f) => !f.sentAt && !f.cancelled).length, 0),
+    envios_registrados: state.outbox.length,
+    nota: 'Estado em arquivo local (efêmero no Railway); planilha Leads Jb9 é o banco durável.',
+  };
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
 
-  // --- Verificação da Meta (GET) ---
   if (req.method === 'GET' && url.pathname === '/webhook') {
     const mode = url.searchParams.get('hub.mode');
     const token = url.searchParams.get('hub.verify_token');
@@ -49,51 +695,47 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end(challenge);
       log('Webhook verificado pela Meta');
-    } else {
-      res.writeHead(403);
-      res.end('Forbidden');
-    }
+    } else { res.writeHead(403); res.end('Forbidden'); }
     return;
   }
 
-  // --- Recebimento de mensagens (POST) ---
   if (req.method === 'POST' && url.pathname === '/webhook') {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const raw = Buffer.concat(chunks);
-      // Responde 200 rápido (a Meta retenta se demorar / não for 200)
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end('OK');
+      res.end('OK'); // responde rápido; a Meta retenta se demorar
       if (!verifySignature(raw, req.headers['x-hub-signature-256'])) {
         log('Assinatura inválida — mensagem ignorada');
         return;
       }
-      try {
-        const body = JSON.parse(raw.toString('utf8'));
-        for (const entry of body.entry || []) {
-          for (const change of entry.changes || []) {
-            const value = change.value || {};
-            const messages = value.messages || [];
-            const contacts = value.contacts || [];
-            for (const m of messages) {
-              const contact = contacts.find((c) => c.wa_id === m.from) || {};
-              const lead = {
-                received_at: new Date().toISOString(),
-                message_id: m.id,
-                from: m.from,
-                name: contact.profile?.name || null,
-                type: m.type,
-                text: m.text?.body || null,
-                timestamp: m.timestamp,
-              };
-              if (saveLead(lead)) log('Lead salvo:', lead.from, lead.name, lead.text);
-              else log('Lead duplicado, ignorado:', m.id);
+      (async () => {
+        try {
+          const body = JSON.parse(raw.toString('utf8'));
+          for (const entry of body.entry || []) {
+            for (const change of entry.changes || []) {
+              const value = change.value || {};
+              const contacts = value.contacts || [];
+              for (const m of value.messages || []) {
+                if (state.processedMessageIds.includes(m.id)) { log('Mensagem duplicada, ignorada:', m.id); continue; }
+                state.processedMessageIds.push(m.id);
+                if (state.processedMessageIds.length > 2000) state.processedMessageIds = state.processedMessageIds.slice(-2000);
+                const contact = contacts.find((c) => c.wa_id === m.from) || {};
+                const text = m.text?.body || m.button?.text || m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || null;
+                const lead = {
+                  received_at: new Date().toISOString(), message_id: m.id, from: m.from,
+                  name: contact.profile?.name || null, type: m.type, text, timestamp: m.timestamp,
+                };
+                if (saveLead(lead)) log('Mensagem salva:', lead.from, lead.name, lead.text);
+                saveStateSoon();
+                await handleInbound({ from: m.from, name: lead.name, text, type: m.type });
+              }
+              if (value.statuses) log('Status:', JSON.stringify(value.statuses).slice(0, 300));
             }
-            if (value.statuses) log('Status:', JSON.stringify(value.statuses));
           }
-        }
-      } catch (e) { log('Erro ao processar POST:', e.message); }
+        } catch (e) { log('Erro ao processar POST:', e.message); }
+      })();
     });
     return;
   }
@@ -106,7 +748,13 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, verify_token_configured: !!VERIFY_TOKEN }));
+    res.end(JSON.stringify({ ok: true, verify_token_configured: !!VERIFY_TOKEN, julia_enabled: JULIA_ENABLED, whatsapp_token_configured: !!WHATSAPP_TOKEN }));
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(statusSummary(), null, 2));
     return;
   }
 
@@ -122,8 +770,30 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Só em DRY_RUN: dispara o agendador com relógio simulado (testes locais)
+  if (req.method === 'POST' && url.pathname === '/__tick' && DRY_RUN) {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      let now = new Date();
+      try { const b = JSON.parse(Buffer.concat(chunks).toString() || '{}'); if (b.now) now = new Date(b.now); } catch {}
+      await tick(now);
+      saveState();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, now: now.toISOString() }));
+    });
+    return;
+  }
+
   res.writeHead(404);
   res.end('Not found');
 });
 
-server.listen(PORT, () => log(`Webhook ouvindo na porta ${PORT} — GET /webhook para verificação, POST /webhook para mensagens`));
+if (require.main === module) {
+  server.listen(PORT, () => {
+    log(`Webhook ouvindo na porta ${PORT} — Júlia ${JULIA_ENABLED ? 'ligada' : 'desligada'}, envio ${DRY_RUN ? 'DRY_RUN' : WHATSAPP_TOKEN ? 'real (token configurado)' : 'sem token (só registra)'}`);
+    setInterval(() => tick().catch((e) => log('tick erro:', e.message)), TICK_MS);
+  });
+}
+
+module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, _state: () => state };
