@@ -449,6 +449,29 @@ async function handleLeadMessage(conv, lead, text) {
   saveStateSoon();
 }
 
+
+// ---------- assistente interna da equipe ----------
+function meusLeads(consultora){return Object.values(state.leads).filter(l=>l.consultora===consultora.id).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));}
+function leadLinha(l){return `${l.abc?'['+l.abc+'] ':''}${l.name||'sem nome'} — ${l.data.imovel||'imóvel não informado'} — ${l.status}${l.etapa?' / '+l.etapa:''}`;}
+async function handleSetorMessage(kind, from, text){
+  const t=norm(text); const setor=SETORES[kind];
+  const recados=state.sectorRoutings.filter(r=>r.setor===kind);
+  if(/recebido|ok/.test(t)){
+    const r=[...recados].reverse().find(x=>!x.recebidoEm);
+    if(r){r.recebidoEm=new Date().toISOString();saveStateSoon();await sendText(from,`Marcado como recebido: recado de ${r.name||'+'+r.from}.`);}
+    else await sendText(from,'Nenhum recado pendente de confirmação por aqui.');
+    return;
+  }
+  if(/recado|hoje|pendente|urgente/.test(t)){
+    const hoje=spParts().date;
+    const lista=recados.filter(r=>new Date(r.at).toLocaleDateString('en-CA',{timeZone:'America/Sao_Paulo'})===hoje);
+    if(!lista.length){await sendText(from,`Nenhum recado para o ${setor.nome} hoje até agora.`);return;}
+    await sendText(from,`Recados de hoje (${setor.nome}):\n`+lista.map(r=>`- ${r.name||'sem nome'} (+${r.from}): ${r.text}${r.recebidoEm?' [recebido]':''}`).join('\n')+'\n\nResponda "recebido" para confirmar o último pendente.');
+    return;
+  }
+  await sendText(from,`Oi! Aqui é a Júlia. Para o ${setor.nome} eu posso: mostrar os "recados de hoje" e marcar "recebido" quando confirmarem. É só me pedir.`);
+}
+
 // ---------- mensagens de consultoras (check-in / OK do lead) ----------
 async function handleConsultoraMessage(consultora, text) {
   const t = norm(text);
@@ -483,7 +506,33 @@ async function handleConsultoraMessage(consultora, text) {
     }
     return;
   }
-  log('Mensagem de consultora (sem ação automática):', consultora.nome, text?.slice(0, 80));
+  const meus=meusLeads(consultora);
+  const etapaMatch=t.match(/(visita agendada|proposta feita|proposta|fechou|fechado|perdeu|perdido|em atendimento)/);
+  if(etapaMatch && /(status|atualiza|marca|anota)/.test(t) || etapaMatch && meus.length===1){
+    const lead=meus.find(l=>l.name && t.includes(norm(l.name).split(' ')[0])) || meus[0];
+    if(lead){lead.etapa=etapaMatch[1];lead.etapaEm=new Date().toISOString();if(/fechou|fechado/.test(t))lead.status='fechado';if(/perdeu|perdido/.test(t))lead.status='perdido';saveStateSoon();await sendText(consultora.wa,`Anotado: ${lead.name||'lead'} agora está "${lead.etapa}".`);return;}
+  }
+  if(/meus leads|leads de hoje|leads em aberto|quantos/.test(t)){
+    const abertos=meus.filter(l=>!['fechado','perdido','optout','encerrado'].includes(l.status));
+    await sendText(consultora.wa, abertos.length?`Seus leads em aberto (${abertos.length}):\n`+abertos.slice(0,15).map(leadLinha).join('\n'):'Você não tem lead em aberto comigo no momento.');
+    return;
+  }
+  if(/leads a\b|classe a/.test(t)){
+    const a=meus.filter(l=>l.abc==='A'&&!['fechado','perdido'].includes(l.status));
+    await sendText(consultora.wa, a.length?'Seus leads A em aberto:\n'+a.map(leadLinha).join('\n'):'Nenhum lead A em aberto para você.');
+    return;
+  }
+  if(/status/.test(t)){
+    const lead=meus.find(l=>l.name && t.includes(norm(l.name).split(' ')[0]));
+    await sendText(consultora.wa, lead?leadSummary(lead)+`\nStatus: ${lead.status}${lead.etapa?' / '+lead.etapa:''}`:'Me diz o nome do lead, ex.: "status Maria". Só mostro os seus leads.');
+    return;
+  }
+  if(/caucao|garantia|reserva|vistoria|seguro/.test(t)){
+    await sendText(consultora.wa,'Resumo do nosso modelo: caução de 3 aluguéis brutos (proposta aceita +20%), parcelável no cartão em até 12x com taxa da maquininha; reserva de 50% do aluguel, na assinatura os outros 50% + cauções, próximo aluguel 30 dias após a entrada; vistoria 15% da proposta aceita; sem outras taxas. Seguro-fiança também atendemos (Porto, Too, Potencial, Tokio).');
+    return;
+  }
+  await sendText(consultora.wa,`Oi, ${consultora.nome}! Posso te ajudar com: "meus leads", "leads A", "status [nome]" e atualizar etapa, ex.: "atualiza status Maria visita agendada", "proposta feita", "fechou", "perdeu".`);
+  log('Mensagem de consultora:', consultora.nome, text?.slice(0, 80));
 }
 
 // ---------- entrada principal ----------
@@ -491,7 +540,8 @@ async function handleInbound({ from, name, text, type }) {
   if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
   const consultora = consultoraByWa(from);
   if (consultora) return handleConsultoraMessage(consultora, text || '');
-  if (setorByWa(from) || sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
+  if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('apresentacao equipe')) {
     const msg = (nome) => `Oi, ${nome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9. Sou a nova atendente do WhatsApp da empresa: recebo os clientes a qualquer hora, entendo o que procuram (prazo, valor, bairro, garantia), explico nosso modelo de consultoria e encaminho o lead validado para a consultora da vez, com tudo registrado. Recados de financeiro/administrativo eu direciono ao setor certo. Para receber meus encaminhamentos, é só manter essa conversa aberta e responder meu check-in das 9h. Qualquer dúvida, me chama por aqui!`;
     await sendText(CONSULTORAS[0].wa, msg('Franciele'));
