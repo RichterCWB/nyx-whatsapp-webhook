@@ -98,6 +98,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && (url.pathname === '/privacy' || url.pathname === '/politica-de-privacidade')) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Política de Privacidade — Jb9 Imóveis</title></head><body style="font-family:system-ui,Arial,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#222"><h1>Política de Privacidade — Jb9 Imóveis</h1><p>Última atualização: 11 de dezembro de 2026.</p><p>A Jb9 Imóveis Ltda respeita a sua privacidade e trata dados pessoais conforme a Lei Geral de Proteção de Dados (Lei nº 13.709/2018 — LGPD).</p><h2>Dados que coletamos</h2><p>Quando você entra em contato conosco, inclusive pelo WhatsApp, podemos coletar nome, número de telefone, e-mail e o conteúdo das mensagens trocadas, além de informações sobre o imóvel de seu interesse.</p><h2>Como usamos os dados</h2><p>Usamos esses dados para atender você, responder dúvidas, apresentar imóveis, agendar visitas, encaminhar seu contato ao corretor responsável e cumprir obrigações legais e contratuais. Não vendemos seus dados pessoais.</p><h2>Compartilhamento</h2><p>Podemos compartilhar dados apenas com corretores e setores da Jb9 Imóveis envolvidos no seu atendimento, com prestadores necessários à operação dos nossos canais de comunicação (como a Meta/WhatsApp) e quando exigido por lei ou autoridade competente.</p><h2>Seus direitos</h2><p>Você pode solicitar confirmação, acesso, correção, anonimização, bloqueio ou eliminação dos seus dados pessoais, bem como revogar consentimentos, pelo e-mail contato@jb9.com.br.</p><h2>Segurança e retenção</h2><p>Adotamos medidas razoáveis de segurança e mantemos os dados apenas pelo tempo necessário ao atendimento e ao cumprimento de obrigações legais.</p><h2>Contato</h2><p>Jb9 Imóveis Ltda — contato@jb9.com.br</p></body></html>`);
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, verify_token_configured: !!VERIFY_TOKEN }));
