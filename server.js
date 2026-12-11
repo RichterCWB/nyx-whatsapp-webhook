@@ -542,6 +542,13 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('novidade equipe')) {
+    await sendText(CONSULTORAS[0].wa, 'Novidade: agora você também pode me consultar direto por aqui. Manda "meus leads", "leads A" ou "status [nome do cliente]". Para atualizar, escreve por exemplo: "atualiza status Maria visita agendada". Também vale "proposta feita", "fechou" ou "perdeu". Você vê só os seus leads. Testa aí e me fala se respondeu certinho!');
+    await sendText(CONSULTORAS[1].wa, 'Novidade: agora você também pode me consultar direto por aqui. Manda "meus leads", "leads A" ou "status [nome do cliente]". Para atualizar, escreve por exemplo: "atualiza status Maria visita agendada". Também vale "proposta feita", "fechou" ou "perdeu". Você vê só os seus leads. Testa aí e me fala se respondeu certinho!');
+    await sendText(SETORES.financeiro.wa, 'Novidade: agora vocês também podem me consultar direto por aqui. Mandem "recados de hoje" para ver os recados do setor e respondam "recebido" para confirmar. Testem aí e me falem se respondeu certinho!');
+    await sendText(from, 'Novidade enviada para Franciele, Isabele e Financeiro.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('apresentacao equipe')) {
     const msg = (nome) => `Oi, ${nome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9. Sou a nova atendente do WhatsApp da empresa: recebo os clientes a qualquer hora, entendo o que procuram (prazo, valor, bairro, garantia), explico nosso modelo de consultoria e encaminho o lead validado para a consultora da vez, com tudo registrado. Recados de financeiro/administrativo eu direciono ao setor certo. Para receber meus encaminhamentos, é só manter essa conversa aberta e responder meu check-in das 9h. Qualquer dúvida, me chama por aqui!`;
     await sendText(CONSULTORAS[0].wa, msg('Franciele'));
