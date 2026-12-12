@@ -40,6 +40,12 @@ const AI_WEBHOOK_URL = process.env.AI_WEBHOOK_URL || '';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
+// Preços do Flash-Lite (USD por 1M de tokens) p/ estimar o gasto nos
+// relatórios; ajustáveis por env se o Google mudar a tabela.
+const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
+const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
+const USD_BRL = Number(process.env.USD_BRL || 5.40);
+const JULIA_VERSAO = '2026-12-12-pos-encaminhamento-ia+gasto-gemini';
 const EVENING_CUTOFF_HOUR = Number(process.env.EVENING_CUTOFF_HOUR || 21);
 const LEADS_FILE = process.env.LEADS_FILE || path.join(__dirname, 'leads.jsonl');
 const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'state.json');
@@ -108,6 +114,7 @@ function emptyState() {
     roleta: { nextIndex: 0, lastAssigned: null },
     checkins: {}, checkinSent: {}, checkinReminded: {},
     outbox: [], recados: [], sectorRoutings: [],
+    geminiUsage: { total: { calls: 0, promptTokens: 0, outputTokens: 0 }, byDay: {} },
   };
 }
 function loadState() {
@@ -319,6 +326,17 @@ function faqReply(text, data = {}) {
     return 'O condomínio você paga a fatura e manda a fatura paga para nós; no mês seguinte descontamos do aluguel os valores que por lei não são do inquilino, como fundo de obra e fundo de reserva.';
   if (/administracao|\badm\b|quanto cobram|comissao/.test(t) && /quanto|valor|cobram|taxa|administracao|comissao/.test(t))
     return 'Para deixar seu imóvel com a gente, a taxa administrativa está promocional em 6%, já com assessoria jurídica, administrativa e financeira, e a avaliação do imóvel é gratuita. A consultora te passa todos os detalhes e confirma as condições do seu caso.';
+  // custo de entrada, em qualquer formulação ("quanto gasto pra entrar",
+  // "o que pago pra entrar", "qual o gasto...") — responde completo e,
+  // se a pergunta também falar de visita/prazo, responde as duas partes.
+  const querEntrada = /(quanto|qual|o que).{0,30}(gasto|pago|custa|preciso|valor|custo).{0,30}(entrar|entrada)|gasto (pra|para) entrar|pago (pra|para) entrar|custo (de|da) entrada|valor (de|da) entrada|quanto custa entrar/.test(t);
+  const querTempoEntrada = /(em quanto tempo|quanto tempo|qual (o )?prazo).{0,30}(entra|entrar|mudar|muda|pegar as chaves)|consigo entra/.test(t);
+  if ((querEntrada || querTempoEntrada) && data.tipo !== 'captacao') {
+    let r = 'Para entrar é assim: reserva de 50% do aluguel para segurar o imóvel; na assinatura, os outros 50% e os 3 cauções (o caução pode parcelar no cartão em até 12x). Fora isso, só a vistoria, 15% do valor da proposta aceita, paga direto à vistoriadora. Sem FCI nem outras taxas, e o próximo aluguel só vence 30 dias depois da entrada.';
+    if (querTempoEntrada) r += ' E o processo é rápido: com o imóvel liberado, utilidades ligadas e o proprietário ágil, a gente coloca você dentro em até 48h depois da proposta aceita e da documentação.';
+    if (/visita|visitar|agendar/.test(t)) r += ' A visita quem agenda é a consultora, porque a maioria das chaves fica com o proprietário — ela te chama com os horários.';
+    return r;
+  }
   if (/taxa|fci|custo|quanto custa (para )?entrar/.test(t) && data.tipo !== 'captacao')
     return 'Sem taxas escondidas: só reserva, restante do primeiro aluguel, caução e vistoria (15% da proposta aceita). Não cobramos FCI nem outras taxas.';
   if (/documento|analise|aprovacao|cpf|renda/.test(t))
@@ -350,8 +368,9 @@ async function aiHook(context) {
 // A IA conversa e coleta dados em linguagem natural; as regras duras
 // (roleta, check-in, SLA, ABC, repescagem, encaminhamento) continuam no
 // código. Sem GEMINI_API_KEY ou se a API falhar, cai para o roteiro.
-function juliaSystemPrompt(lead) {
+function juliaSystemPrompt(lead, mode = 'qualificacao') {
   const d = lead.data;
+  const posEncaminhamento = mode === 'pos_encaminhamento';
   const tipo = d.tipo === 'captacao' ? 'CAPTAÇÃO (a pessoa quer deixar o imóvel dela com a Jb9 para vender ou alugar)'
     : d.tipo === 'venda' ? 'COMPRA de imóvel' : 'LOCAÇÃO de imóvel';
   return `Você é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis (Curitiba), atendendo no WhatsApp da empresa. Você conversa como uma pessoa de verdade: calorosa, direta, sem repetir frases, reconhecendo o que o cliente acabou de dizer antes de perguntar a próxima coisa. Mensagens curtas de WhatsApp (1 a 3 frases), no máximo uma pergunta por mensagem. Nunca diga que é IA nem robô; se perguntarem, diga que é do pré-atendimento da Jb9 e que a consultora assume na sequência.
@@ -359,10 +378,10 @@ function juliaSystemPrompt(lead) {
 CONTEXTO DESTE ATENDIMENTO: ${tipo}. Nome do cliente: ${lead.name || 'ainda não sabemos'}. Imóvel de interesse: ${d.imovel || 'não informado'}${d.valor ? ` (valor anunciado de referência: R$ ${d.valor})` : ''}. Origem: ${lead.origem}.
 Dados já coletados (não pergunte de novo o que já está aqui): ${JSON.stringify(d)}.
 
-SEU OBJETIVO: entender o cliente e coletar, de forma natural e sem encurralar, o que falta para a consultora atender bem:
+${posEncaminhamento ? `SITUAÇÃO ATUAL: este cliente JÁ foi registrado e o atendimento dele já está com a consultora (ela chama no primeiro horário / já foi acionada). Ele voltou a falar com você, provavelmente com uma dúvida. SEU OBJETIVO AGORA: responder a dúvida dele de verdade, com o que você sabe da Jb9, de forma calorosa e direta. NUNCA responda só "já está tudo anotado" nem repita uma frase genérica — se ele perguntou, ele quer a resposta. Não peça de novo dados já coletados, não recomece a qualificação e não prometa horário exato de retorno. Se ele trouxer um detalhe novo (disponibilidade, preferência, outro imóvel), agradeça, registre em "dados" quando couber e diga que já passa para a consultora. Marque encaminhar=false sempre.` : `SEU OBJETIVO: entender o cliente e coletar, de forma natural e sem encurralar, o que falta para a consultora atender bem:
 - LOCAÇÃO: prazo para mudar; teto de aluguel mensal confortável; o que é imprescindível no imóvel; ideia de garantia do cliente (pergunte aberto, deixe ele explicar); melhores dias/horários para visitar.
 - COMPRA: prazo para comprar; forma de pagamento (à vista ou financiamento).
-- CAPTAÇÃO (enxuta): só nome, se é venda ou locação e valor aproximado pretendido. Não peça bairro, tipo, prazo nem detalhes — a consultora levanta no contato. Assim que tiver esses três, encaminhe.
+- CAPTAÇÃO (enxuta): só nome, se é venda ou locação e valor aproximado pretendido. Não peça bairro, tipo, prazo nem detalhes — a consultora levanta no contato. Assim que tiver esses três, encaminhe.`}
 
 COMO A Jb9 TRABALHA (explique quando fizer sentido, sem despejar tudo de uma vez):
 - Consultoria: localizamos o imóvel certo para a pessoa; se o do anúncio não for o ideal, ela pode mandar links de outros imóveis, até de outras imobiliárias, que tentamos trazer para a nossa carteira. Dá para deixar o crédito pré-aprovado pelo CPF antes de achar o imóvel.
@@ -379,6 +398,8 @@ REGRAS INEGOCIÁVEIS:
 - NUNCA invente imóvel, preço, disponibilidade ou característica que não esteja nos dados acima. Se não souber, diga que a consultora confirma.
 - Nunca prometa desconto, aprovação de crédito ou data de visita.
 - Nunca fale de valores internos de referência de ticket nem de classificação de lead.
+- Responda TODAS as partes da pergunta do cliente: se ele perguntou custo de entrada E visita, responda os dois na mesma mensagem, sem deixar metade sem resposta.
+- Uma pergunta de dúvida (caução, custo para entrar, pet, prazo de entrada, documento) NÃO é motivo para encaminhar sozinha: responda a dúvida e continue coletando o que falta, com naturalidade.
 - Se o cliente pedir humano/atendente, responda acolhendo e marque encaminhar=true.
 - Quando tiver coletado o essencial do objetivo (ou o cliente pedir para visitar/falar com a consultora), marque encaminhar=true e faça uma despedida curta dizendo que a consultora já vai chamar com tudo que conversaram — sem citar nome de consultora (o sistema escolhe).
 - Se faltar só um dado e o cliente estiver enrolando ou pedindo para avançar, encaminhe mesmo assim: nunca bloqueie o encaminhamento por falta de informação.
@@ -403,7 +424,58 @@ function applyAiData(lead, dados) {
   const nome = txt(dados.nome, 80); if (nome && !lead.name) lead.name = nome;
 }
 
-async function geminiQualify(conv, lead, text) {
+// Contabilidade do gasto com a API do Gemini (tokens reais devolvidos
+// pela API em usageMetadata) para os relatórios diário/semanal do Jean.
+// Atenção: fica no state.json, que zera em redeploy no Railway — o
+// relatório diário lê o dia corrente; o acumulado é "desde o último
+// restart". O saldo oficial é o do AI Studio (pré-pago R$ 30).
+function recordGeminiUsage(usage) {
+  if (!usage) return;
+  if (!state.geminiUsage) state.geminiUsage = { total: { calls: 0, promptTokens: 0, outputTokens: 0 }, byDay: {} };
+  const prompt = Number(usage.promptTokenCount || 0);
+  const output = Number(usage.candidatesTokenCount || 0) + Number(usage.thoughtsTokenCount || 0);
+  const day = spParts().date;
+  if (!state.geminiUsage.byDay[day]) state.geminiUsage.byDay[day] = { calls: 0, promptTokens: 0, outputTokens: 0 };
+  for (const bucket of [state.geminiUsage.total, state.geminiUsage.byDay[day]]) {
+    bucket.calls += 1; bucket.promptTokens += prompt; bucket.outputTokens += output;
+  }
+  saveStateSoon();
+}
+function geminiCost(bucket) {
+  const usd = (bucket.promptTokens / 1e6) * GEMINI_PRICE_IN_USD_PER_M
+    + (bucket.outputTokens / 1e6) * GEMINI_PRICE_OUT_USD_PER_M;
+  return {
+    chamadas: bucket.calls,
+    tokens_entrada: bucket.promptTokens,
+    tokens_saida: bucket.outputTokens,
+    custo_estimado_usd: Number(usd.toFixed(4)),
+    custo_estimado_brl: Number((usd * USD_BRL).toFixed(2)),
+  };
+}
+function geminiUsageSummary() {
+  const usage = state.geminiUsage || { total: { calls: 0, promptTokens: 0, outputTokens: 0 }, byDay: {} };
+  const day = spParts().date;
+  const hoje = usage.byDay[day] || { calls: 0, promptTokens: 0, outputTokens: 0 };
+  // últimos 7 dias (para o relatório semanal), somando os dias registrados
+  const semana = { calls: 0, promptTokens: 0, outputTokens: 0 };
+  const dias = Object.keys(usage.byDay).sort().slice(-7);
+  for (const d of dias) {
+    semana.calls += usage.byDay[d].calls;
+    semana.promptTokens += usage.byDay[d].promptTokens;
+    semana.outputTokens += usage.byDay[d].outputTokens;
+  }
+  return {
+    modelo: GEMINI_API_KEY ? GEMINI_MODEL : null,
+    precos_usd_por_1m_tokens: { entrada: GEMINI_PRICE_IN_USD_PER_M, saida: GEMINI_PRICE_OUT_USD_PER_M },
+    cambio_usd_brl_usado: USD_BRL,
+    hoje: { data: day, ...geminiCost(hoje) },
+    ultimos_7_dias_registrados: { dias, ...geminiCost(semana) },
+    acumulado_desde_ultimo_restart: geminiCost(usage.total),
+    nota: 'Estimativa pelos tokens reais da API; saldo oficial é o pré-pago no AI Studio. Contador zera em redeploy do Railway.',
+  };
+}
+
+async function geminiQualify(conv, lead, text, mode = 'qualificacao') {
   if (!GEMINI_API_KEY) return null;
   const historico = (lead.history || []).slice(-12).map((h) => ({
     role: h.de === 'julia' ? 'model' : 'user',
@@ -419,7 +491,7 @@ async function geminiQualify(conv, lead, text) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: juliaSystemPrompt(lead) }] },
+        systemInstruction: { parts: [{ text: juliaSystemPrompt(lead, mode) }] },
         contents: historico,
         generationConfig: {
           temperature: 0.7, maxOutputTokens: 500,
@@ -440,6 +512,7 @@ async function geminiQualify(conv, lead, text) {
     clearTimeout(timer);
     if (!res.ok) { log('Gemini HTTP', res.status); return null; }
     const data = await res.json();
+    recordGeminiUsage(data?.usageMetadata);
     const raw = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
     const parsed = JSON.parse(raw);
     const reply = typeof parsed.reply === 'string' ? parsed.reply.trim() : '';
@@ -451,6 +524,42 @@ async function geminiQualify(conv, lead, text) {
     }
     return { reply, dados: parsed.dados || {}, encaminhar: parsed.encaminhar === true };
   } catch (e) { log('Gemini falhou:', e.message); return null; }
+}
+
+// Cliente já registrado/encaminhado que volta a falar: a Júlia continua
+// atendendo e respondendo dúvidas de verdade (IA primeiro, FAQ depois),
+// em vez de repetir uma frase genérica. Nunca cria lead duplicado.
+async function responderPosEncaminhamento(lead, conv, from, text) {
+  lead.history.push({ at: new Date().toISOString(), de: 'cliente', texto: (text || '').slice(0, 300) });
+  lead.lastInboundAt = new Date().toISOString();
+  const extra = extractData(text || '', {});
+  if (extra.imovel && lead.data.imovel && extra.imovel !== lead.data.imovel) lead.data.imovelExtra = extra.imovel;
+  const ai = await geminiQualify(conv, lead, text || '', 'pos_encaminhamento');
+  if (ai) {
+    applyAiData(lead, ai.dados);
+    lead.history.push({ at: new Date().toISOString(), de: 'julia', texto: ai.reply.slice(0, 500) });
+    saveStateSoon();
+    await sendText(from, ai.reply);
+    return;
+  }
+  const faq = faqReply(text || '', lead.data);
+  if (faq) {
+    lead.history.push({ at: new Date().toISOString(), de: 'julia', texto: faq.slice(0, 500) });
+    saveStateSoon();
+    await sendText(from, faq);
+    return;
+  }
+  // último recurso, variando a frase para nunca repetir a mesma
+  const genericas = [
+    'Boa, deixei isso anotado aqui para a consultora já chegar sabendo. Ela te chama no primeiro horário, tá?',
+    'Anotado! Já passei esse detalhe para a consultora. Se lembrar de mais alguma coisa do imóvel, pode mandar por aqui.',
+    'Perfeito, registrei aqui. A consultora te retorna no primeiro horário com tudo que conversamos.',
+  ];
+  const n = lead.history.filter((h) => h.de === 'julia').length;
+  const msg = genericas[n % genericas.length];
+  lead.history.push({ at: new Date().toISOString(), de: 'julia', texto: msg });
+  saveStateSoon();
+  await sendText(from, msg);
 }
 
 // ---------- roleta / check-in ----------
@@ -863,7 +972,7 @@ async function handleInbound({ from, name, text, type }) {
       saveStateSoon();
       return;
     }
-    if (outroImovel || kind === 'lead') {
+    if (outroImovel || d.imovel || /https?:\/\//.test(text || '')) {
       const atual = consultoraById(existing.consultora);
       if (d.imovel) existing.data.imovelExtra = d.imovel;
       conv.stage = 'aguardando_escolha_consultora';
@@ -874,12 +983,11 @@ async function handleInbound({ from, name, text, type }) {
     }
   }
 
-  // já registrado e aguardando consultora online: só confirma, sem loop
-  if (existing && existing.status === 'aguardando_consultora_online') {
-    existing.history.push({ at: new Date().toISOString(), de: 'cliente', texto: (text || '').slice(0, 300) });
-    saveStateSoon();
-    const faqAguardando = faqReply(text || '', existing.data);
-    await sendText(from, faqAguardando || 'Recebido! Já está tudo anotado aqui e nossa consultora te chama no primeiro horário. Se quiser adiantar mais algum detalhe do imóvel, pode mandar por aqui.');
+  // já registrado (aguardando consultora online ou já encaminhado) e
+  // voltando a falar: Júlia continua respondendo dúvidas de verdade,
+  // sem frase genérica repetida e sem criar lead duplicado.
+  if (existing && (existing.status === 'aguardando_consultora_online' || existing.status === 'encaminhado')) {
+    await responderPosEncaminhamento(existing, conv, from, text || '');
     return;
   }
 
@@ -1032,6 +1140,8 @@ function statusSummary() {
     ai_hook_configured: !!AI_WEBHOOK_URL,
     gemini_configured: !!GEMINI_API_KEY,
     gemini_model: GEMINI_API_KEY ? GEMINI_MODEL : null,
+    julia_versao: JULIA_VERSAO,
+    gemini_uso: geminiUsageSummary(),
     templates: TEMPLATES,
     consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id] })),
     roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
