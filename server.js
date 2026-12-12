@@ -551,6 +551,11 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia bru franciele')) {
+    await sendText(CONSULTORAS[0].wa, 'Lead novo (e-mail Zap) — brurodrigues2016, (41) 99587-7877, brurodrigues2016@gmail.com. CA00633 Tingui, R$ 4.400/mês. Clicou para WhatsApp, mas a mensagem não chegou na Júlia. Buscando há 10 dias, 48 imóveis vistos, interesses em Tingui e Cabral.');
+    await sendText(from, 'Lead da brurodrigues2016 enviado para a Franciele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia lead franciele')) {
     const lead=Object.values(state.leads).filter(l=>l.status==='em_qualificacao'||l.status==='aguardando_consultora_online').sort((a,b)=>b.createdAt.localeCompare(a.createdAt))[0];
     if(lead){const conv=state.conversations[normalizeWa(lead.phone)];await forwardLead(lead,conv,{consultoraForcada:CONSULTORAS[0],motivo:'pedido do Jean'});await sendText(from,'Lead enviado para a Franciele.');}
