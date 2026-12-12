@@ -859,6 +859,27 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && url.pathname === '/lead-email') {
+    if (!process.env.ADMIN_KEY || req.headers['x-admin-key'] !== process.env.ADMIN_KEY) { res.writeHead(403); res.end('Forbidden'); return; }
+    const chunks=[]; req.on('data',c=>chunks.push(c));
+    req.on('end', async () => {
+      try {
+        const b=JSON.parse(Buffer.concat(chunks).toString()||'{}');
+        const phone=normalizeWa(String(b.telefone||''));
+        if(!phone){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,erro:'telefone'}));return;}
+        const existing=Object.values(state.leads).find(l=>sameWa(l.phone,phone)||(b.email&&l.data.email===b.email));
+        if(existing){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,lead:existing.id}));return;}
+        const lead=newLead(phone,b.nome||null,{imovel:b.imovel||null,valor:b.valor||null,email:b.email||null,tipo:b.tipo||'locacao'},b.origem||'email');
+        state.conversations[phone]={name:b.nome||null,leadId:lead.id,stage:'novo',lastAt:new Date().toISOString()};
+        saveStateSoon();
+        const nome=(b.nome||'tudo bem').split(' ')[0];
+        await sendTemplate(phone,TEMPLATES.repescagem_dia3,[nome,b.imovel||'imóvel de interesse']);
+        res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,lead:lead.id}));
+      } catch(e){res.writeHead(500,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,erro:e.message}));}
+    });
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, verify_token_configured: !!VERIFY_TOKEN, julia_enabled: JULIA_ENABLED, whatsapp_token_configured: !!WHATSAPP_TOKEN }));
