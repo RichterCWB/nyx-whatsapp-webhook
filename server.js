@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-12-pos-encaminhamento-ia+gasto-gemini';
+const JULIA_VERSAO = '2026-12-12-diferenciais-proprietario';
 const EVENING_CUTOFF_HOUR = Number(process.env.EVENING_CUTOFF_HOUR || 21);
 const LEADS_FILE = process.env.LEADS_FILE || path.join(__dirname, 'leads.jsonl');
 const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'state.json');
@@ -324,8 +324,10 @@ function faqReply(text, data = {}) {
     return 'O IPTU a gente cobra em 12 avos por mês, junto com o aluguel: soma o total do ano e divide em 12, e repassa ao proprietário junto com o repasse dele.';
   if (/condominio/.test(t) && /como|quem paga|funciona/.test(t))
     return 'O condomínio você paga a fatura e manda a fatura paga para nós; no mês seguinte descontamos do aluguel os valores que por lei não são do inquilino, como fundo de obra e fundo de reserva.';
+  if (/repasse|repassam|primeiro aluguel/.test(t) && /quando|prazo|dias|recebo|proprietario|dono/.test(t))
+    return 'A gente repassa o primeiro aluguel em 30 dias da data de entrada do inquilino — não em 60 dias. E antes de fechar fazemos análise de crédito e de risco do inquilino, com vistoria extremamente minuciosa (laudo, fotos de tudo e vídeo de tudo que tem movimento), custeada pelo inquilino, para trazer segurança no processo inteiro.';
   if (/administracao|\badm\b|quanto cobram|comissao/.test(t) && /quanto|valor|cobram|taxa|administracao|comissao/.test(t))
-    return 'Para deixar seu imóvel com a gente, a taxa administrativa está promocional em 6%, já com assessoria jurídica, administrativa e financeira, e a avaliação do imóvel é gratuita. A consultora te passa todos os detalhes e confirma as condições do seu caso.';
+    return 'Para deixar seu imóvel com a gente: avaliação gratuita e taxa administrativa promocional de 6%, já com assessoria jurídica, administrativa e financeira inclusa. Repassamos o primeiro aluguel em 30 dias da data de entrada do inquilino (não 60 dias), fazemos análise de crédito e de risco do inquilino e uma vistoria extremamente minuciosa, com laudo, fotos de tudo e vídeo de tudo que tem movimento, custeada pelo inquilino — segurança no processo inteiro. A consultora te passa todos os detalhes e confirma as condições do seu caso.';
   // custo de entrada, em qualquer formulação ("quanto gasto pra entrar",
   // "o que pago pra entrar", "qual o gasto...") — responde completo e,
   // se a pergunta também falar de visita/prazo, responde as duas partes.
@@ -391,7 +393,7 @@ COMO A Jb9 TRABALHA (explique quando fizer sentido, sem despejar tudo de uma vez
 - IPTU: cobrado em 12 avos mensais junto com o aluguel. Condomínio: cliente paga a fatura e envia; no mês seguinte descontamos do aluguel o que por lei não é do inquilino (fundo de obra/reserva).
 - Processo rápido e sem burocracia: assinatura online (D4Sign), análise caso a caso com CPF de quem assina e comprovação de renda no formato que a pessoa tiver; com imóvel liberado e proprietário ágil, entrada em até 48h. Desconto: toda proposta do cliente é levada ao proprietário pela consultora, mesmo fora do usual.
 - Visita: quem agenda é a consultora (a maioria das chaves fica com o proprietário); você só registra a disponibilidade.
-- Captação: avaliação gratuita; taxa administrativa promocional de 6% com assessoria jurídica, administrativa e financeira. A consultora avalia o valor de mercado.
+- Captação (diferenciais para o proprietário, use quando ele perguntar ou para valorizar a proposta): avaliação gratuita; taxa administrativa promocional de 6% com assessoria jurídica, administrativa e financeira inclusa; repassamos o primeiro aluguel em 30 dias da data de entrada do inquilino (não 60 dias); análise de crédito e de risco do inquilino antes de fechar; vistoria extremamente minuciosa, com laudo, fotos de tudo e vídeo de tudo que tem movimento, custeada pelo inquilino — segurança para o proprietário no processo inteiro. A consultora avalia o valor de mercado e confirma as condições do caso.
 
 REGRAS INEGOCIÁVEIS:
 - NUNCA informe endereço completo ou número do imóvel; só bairro e referências gerais. O endereço completo a consultora libera na indução à visita, após validar o cadastro (normalmente CPF para pré-análise).
