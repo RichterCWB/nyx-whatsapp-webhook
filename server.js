@@ -227,7 +227,7 @@ function extractData(text, data = {}) {
   else if ((m = t.match(/(\d+(?:[.,]\d+)?)\s*mil\b/))) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000);
   else if ((m = t.match(/r\$\s*([\d.]+(?:,\d{2})?)/))) data.valor = Math.round(parseFloat(m[1].replace(/\./g, '').replace(',', '.')));
   // prazo para mudar (dias)
-  if (/\b(hoje|amanha|imediato|urgente|o quanto antes)\b/.test(t)) data.prazoDias = 1;
+  if (/\b(hoje|amanha|imediato|urgente|logo|o quanto antes|quanto antes|rapido)\b/.test(t)) data.prazoDias = 1;
   else if ((m = t.match(/(\d+)\s*dias?\b/))) data.prazoDias = Number(m[1]);
   else if ((m = t.match(/(\d+)\s*semanas?\b/))) data.prazoDias = Number(m[1]) * 7;
   else if (/\b(essa|esta|proxima) semana\b/.test(t)) data.prazoDias = 7;
