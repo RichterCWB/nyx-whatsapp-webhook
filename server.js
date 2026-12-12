@@ -452,7 +452,7 @@ function nextQuestion(lead) {
     if (!d.bairro) return { stage: 'bairro', text: 'Em qual bairro fica o imóvel?' };
     if (!d.tipoImovel) return { stage: 'tipo_imovel', text: 'É casa, apartamento, sobrado, comercial? Me conta um pouco dele (quartos, vagas, tamanho).' };
     if (!d.valorPretendido) return { stage: 'valor_pretendido', text: d.finalidade === 'venda' ? 'Você já tem um valor em mente para a venda?' : 'Você já tem um valor de aluguel em mente?' };
-    if (d.prazoDias == null) return { stage: 'prazo', text: 'E qual sua urgência: precisa resolver logo ou está sem pressa?' };
+    if (d.prazoDias == null) return { stage: 'prazo', text: 'E me conta, você está com pressa para resolver ou dá para ir com calma?' };
     return null;
   }
   if (d.tipo === 'venda') {
@@ -460,8 +460,8 @@ function nextQuestion(lead) {
     if (!d.formaPagamento) return { stage: 'forma_pagamento', text: 'E a compra seria à vista ou financiada? Se for financiamento, a gente já pode deixar sua análise pré-aprovada.' };
     return null;
   }
-  if (d.prazoDias == null) return { stage: 'prazo', text: 'Me conta: até quando você precisa se mudar?' };
-  if (!d.teto) return { stage: 'teto', text: 'E até quanto você quer gastar de aluguel por mês, para eu só te mostrar o que cabe no seu bolso?' };
+  if (d.prazoDias == null) return { stage: 'prazo', text: 'Me conta um pouquinho: até quando você precisa estar no imóvel novo?' };
+  if (!d.teto) return { stage: 'teto', text: 'Perfeito. E de aluguel, até quanto fica confortável para você por mês?' };
   if (!d.imprescindivel) return { stage: 'imprescindivel', text: 'O que é imprescindível para você nesse imóvel? Quartos, vagas, bairro, alguma particularidade que não pode faltar?' };
   if (!d.garantia) return { stage: 'garantia', text: 'A gente trabalha num modelo de consultoria, então preciso entender seu momento para te indicar o imóvel certo. Me conta, qual é a tua ideia em termos de garantia?' };
   if (!d.disponibilidade) return { stage: 'disponibilidade', text: 'Quais os melhores dias e horários para você visitar? Tento puxar para o quanto antes.' };
