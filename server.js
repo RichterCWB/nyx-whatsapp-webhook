@@ -222,8 +222,9 @@ function extractData(text, data = {}) {
     if (/\b(comprar|compra|venda|financiar|financiamento)\b/.test(t) && !/aluguel/.test(t)) data.tipo = data.tipo || 'venda';
   }
   // valor: "5 mil", "4,5 mil", "R$ 4.400", "4400"
-  let m = t.match(/(\d+(?:[.,]\d+)?)\s*milh(?:ao|oes)\b/);
-  if (m) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000000);
+  let m = t.match(/(\d+(?:[.,]\d+)?)\s*k\b/);
+  if (m) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000);
+  else if ((m = t.match(/(\d+(?:[.,]\d+)?)\s*milh(?:ao|oes)\b/))) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000000);
   else if ((m = t.match(/(\d+(?:[.,]\d+)?)\s*mil\b/))) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000);
   else if ((m = t.match(/r\$\s*([\d.]+(?:,\d{2})?)/))) data.valor = Math.round(parseFloat(m[1].replace(/\./g, '').replace(',', '.')));
   // prazo para mudar (dias)
@@ -268,7 +269,7 @@ function classifyABC(data) {
 function triage(text) {
   const t = norm(text);
   if (/\b(parar|pare|sair|remover|nao quero mais|nao me chama|descadastrar)\b/.test(t)) return 'optout';
-  if (/\b(falar com o jean|falar com jean|com o dono|proprietario da imobiliaria|recado (para|pro) (o )?jean)\b/.test(t)) return 'recado_jean';
+  if (/\b(falar com o jean|falar com jean|com o dono|proprietario da imobiliaria|recado (para|pro) (o )?jean|(envie|envia|manda|mande|passa|passe) (para|pro) (o )?jean)\b/.test(t)) return 'recado_jean';
   const captacao = /\[ig-bio\]\s*(avaliar|vender)\b/i.test(text || '')
     || /\b(avaliar|vender|alugar) (o )?meu imovel\b/.test(t)
     || /\bquero (vender|anunciar|deixar) (meu |um |o )?imovel\b/.test(t)
@@ -293,7 +294,7 @@ function triage(text) {
 
 // FAQ do roteiro aprovado — responde e continua a qualificação.
 // Nunca endereço completo; caução sem afirmar dupla garantia (falar reserva).
-function faqReply(text) {
+function faqReply(text, data = {}) {
   const t = norm(text);
   if (/endereco (completo|exato)|qual (e )?o endereco|numero da (casa|rua)/.test(t))
     return 'O endereço completo a consultora libera na indução à visita, depois de validar seu cadastro (normalmente pedimos o CPF para uma pré-análise). Por aqui eu te passo bairro e referências gerais, tá?';
@@ -309,7 +310,9 @@ function faqReply(text) {
     return 'O IPTU a gente cobra em 12 avos por mês, junto com o aluguel: soma o total do ano e divide em 12, e repassa ao proprietário junto com o repasse dele.';
   if (/condominio/.test(t) && /como|quem paga|funciona/.test(t))
     return 'O condomínio você paga a fatura e manda a fatura paga para nós; no mês seguinte descontamos do aluguel os valores que por lei não são do inquilino, como fundo de obra e fundo de reserva.';
-  if (/taxa|fci|custo|quanto custa (para )?entrar/.test(t))
+  if (/administracao|\badm\b|quanto cobram|comissao/.test(t) && /quanto|valor|cobram|taxa|administracao|comissao/.test(t))
+    return 'Para deixar seu imóvel com a gente, a taxa administrativa está promocional em 6%, já com assessoria jurídica, administrativa e financeira, e a avaliação do imóvel é gratuita. A consultora te passa todos os detalhes e confirma as condições do seu caso.';
+  if (/taxa|fci|custo|quanto custa (para )?entrar/.test(t) && data.tipo !== 'captacao')
     return 'Sem taxas escondidas: só reserva, restante do primeiro aluguel, caução e vistoria (15% da proposta aceita). Não cobramos FCI nem outras taxas.';
   if (/documento|analise|aprovacao|cpf|renda/.test(t))
     return 'A análise é caso a caso: pedimos o CPF de quem vai estar no contrato e a comprovação de renda do jeito que você tiver (holerite, pró-labore, movimentação bancária). Dá até para deixar o crédito pré-aprovado antes de achar o imóvel. Assinatura é online, pela D4Sign, e nosso processo é rápido: com imóvel liberado e proprietário ágil, já colocamos inquilino em até 48h.';
@@ -417,7 +420,9 @@ async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'rol
   if (!consultora) {
     lead.status = 'aguardando_consultora_online';
     saveStateSoon();
-    await sendText(lead.phone, 'Perfeito, já deixei tudo registrado aqui. Nossa consultora te chama no primeiro horário para dar sequência e agendar a visita, tá?');
+    await sendText(lead.phone, lead.data.tipo === 'captacao'
+      ? 'Prontinho, deixei tudo registrado aqui. Nossa consultora te chama no primeiro horário para avaliar seu imóvel e combinar os próximos passos, tá?'
+      : 'Prontinho, deixei tudo registrado aqui. Nossa consultora te chama no primeiro horário para dar sequência e agendar a visita, tá?');
     log('Lead aguardando consultora online:', lead.id);
     return null;
   }
@@ -471,17 +476,19 @@ function nextQuestion(lead) {
 async function handleLeadMessage(conv, lead, text) {
   const d = lead.data;
   const t = norm(text);
+  const ehPergunta = /\?\s*$/.test(text.trim()) || /^(quanto|qual|como|quando|onde|quem|voces|pode|tem)\b/.test(t);
+  const stageAnterior = conv.stage;
   // respostas conforme a pergunta anterior
   if (conv.stage === 'teto' && d.valor && !d.teto) { d.teto = d.valor; }
-  if (conv.stage === 'imprescindivel' && !d.imprescindivel && text.trim().length > 2) d.imprescindivel = text.trim().slice(0, 200);
-  if (conv.stage === 'disponibilidade' && !d.disponibilidade) d.disponibilidade = text.trim().slice(0, 200);
+  if (conv.stage === 'imprescindivel' && !d.imprescindivel && !ehPergunta && text.trim().length > 2) d.imprescindivel = text.trim().slice(0, 200);
+  if (conv.stage === 'disponibilidade' && !d.disponibilidade && !ehPergunta) d.disponibilidade = text.trim().slice(0, 200);
   if (conv.stage === 'forma_pagamento' && !d.formaPagamento) d.formaPagamento = text.trim().slice(0, 100);
   if (conv.stage === 'finalidade' && !d.finalidade) {
     if (/\bvender|venda\b/.test(t)) d.finalidade = 'venda';
     else if (/\balugar|locacao|aluguel\b/.test(t)) d.finalidade = 'locacao';
   }
-  if (conv.stage === 'bairro' && !d.bairro && text.trim().length > 2) d.bairro = text.trim().slice(0, 120);
-  if (conv.stage === 'tipo_imovel' && !d.tipoImovel && text.trim().length > 2) d.tipoImovel = text.trim().slice(0, 200);
+  if (conv.stage === 'bairro' && !d.bairro && !ehPergunta && text.trim().length > 2) d.bairro = text.trim().slice(0, 120);
+  if (conv.stage === 'tipo_imovel' && !d.tipoImovel && !ehPergunta && text.trim().length > 2) d.tipoImovel = text.trim().slice(0, 200);
   if (conv.stage === 'valor_pretendido' && !d.valorPretendido && d.valor) d.valorPretendido = d.valor;
   if ((d.garantia === 'fiador' || d.garantia === 'titulo-capitalizacao') && !d.aberturaCaucao && !d.garantiaChecada) {
     d.garantiaChecada = true;
@@ -509,7 +516,7 @@ async function handleLeadMessage(conv, lead, text) {
     // explica o modelo antes de encaminhar (se ainda não explicou)
     if (!d.modeloExplicado && d.tipo === 'captacao') {
       d.modeloExplicado = true;
-      await sendText(lead.phone, 'Trabalhamos com consultoria imobiliária e nossa carteira de locação parte de R$ 3 mil/mês e a de venda de R$ 500 mil. A consultora avalia seu imóvel, o valor de mercado e já te explica como a gente divulga e conduz tudo.');
+      await sendText(lead.phone, 'A avaliação do seu imóvel é gratuita e a taxa administrativa está promocional em 6%, já com assessoria jurídica, administrativa e financeira. A consultora avalia o valor de mercado e já te explica como a gente divulga e conduz tudo.');
     }
     if (!d.modeloExplicado && d.tipo !== 'venda' && d.tipo !== 'captacao') {
       d.modeloExplicado = true;
@@ -519,7 +526,23 @@ async function handleLeadMessage(conv, lead, text) {
     return;
   }
   conv.stage = q.stage;
-  await sendText(lead.phone, q.text);
+  const reconhecimentos = {
+    finalidade: d.finalidade === 'venda' ? 'Perfeito, vender então. ' : d.finalidade === 'locacao' ? 'Ótimo, para alugar. ' : '',
+    bairro: d.bairro ? `Anotado, ${d.bairro}. ` : '',
+    tipo_imovel: 'Entendi, obrigada pelos detalhes. ',
+    valor_pretendido: d.valorPretendido ? `Certo, em torno de R$ ${d.valorPretendido.toLocaleString('pt-BR')}. ` : '',
+    prazo: 'Entendi o seu prazo. ',
+    teto: d.teto ? `Certo, até R$ ${d.teto.toLocaleString('pt-BR')} por mês. ` : '',
+    imprescindivel: 'Anotado, isso ajuda muito na busca. ',
+    garantia: 'Entendi sua ideia de garantia. ',
+    forma_pagamento: 'Perfeito. ',
+  };
+  const prefixo = reconhecimentos[stageAnterior] || '';
+  // se a pergunta é a mesma de antes (cliente perguntou outra coisa), retoma
+  // de forma natural em vez de repetir a frase idêntica
+  const retomada = conv.ultimaPergunta === q.text ? 'E voltando ao seu imóvel: ' : '';
+  conv.ultimaPergunta = q.text;
+  await sendText(lead.phone, prefixo + retomada + (retomada ? q.text.charAt(0).toLowerCase() + q.text.slice(1) : q.text));
   saveStateSoon();
 }
 
@@ -735,6 +758,15 @@ async function handleInbound({ from, name, text, type }) {
     }
   }
 
+  // já registrado e aguardando consultora online: só confirma, sem loop
+  if (existing && existing.status === 'aguardando_consultora_online') {
+    existing.history.push({ at: new Date().toISOString(), de: 'cliente', texto: (text || '').slice(0, 300) });
+    saveStateSoon();
+    const faqAguardando = faqReply(text || '', existing.data);
+    await sendText(from, faqAguardando || 'Recebido! Já está tudo anotado aqui e nossa consultora te chama no primeiro horário. Se quiser adiantar mais algum detalhe do imóvel, pode mandar por aqui.');
+    return;
+  }
+
   // lead novo ou em qualificação
   let lead = existing && existing.status !== 'encaminhado' ? existing : null;
   const isNew = !lead;
@@ -751,7 +783,7 @@ async function handleInbound({ from, name, text, type }) {
   lead.history.push({ at: new Date().toISOString(), de: 'cliente', texto: (text || '').slice(0, 300) });
   if (/atendente humano|atendimento humano|falar com (um )?(humano|agente|atendente|consultora|corretor)/.test(norm(text))) lead.pediuHumanoEm = new Date().toISOString();
 
-  const faq = faqReply(text || '');
+  const faq = faqReply(text || '', lead.data);
   if (faq && !isNew) { await sendText(from, faq); }
   if (isNew) {
     const primeiroNome = conv.name ? ', ' + conv.name.split(' ')[0] : '';
