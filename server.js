@@ -15,6 +15,10 @@
 //   JULIA_ENABLED       "false" desliga respostas automáticas (só registra)
 //   DRY_RUN             "1" simula envios (grava na outbox do estado, sem rede)
 //   AUDIO_REPESCAGEM_URL link público do áudio curto da Júlia (repescagem +2h)
+//   GEMINI_API_KEY      chave da API do Gemini (conta da imobiliária); com
+//                       ela a Júlia conversa via IA (híbrido: regras duras
+//                       continuam no código); sem ela, roteiro por regras
+//   GEMINI_MODEL        padrão gemini-3.5-flash-lite
 //   AI_WEBHOOK_URL      gancho opcional de IA (POST JSON, espera {reply})
 //   STATE_FILE/LEADS_FILE caminhos alternativos (testes)
 // Nunca logar token/PIN/segredos.
@@ -33,6 +37,9 @@ const JULIA_ENABLED = process.env.JULIA_ENABLED !== 'false';
 const DRY_RUN = process.env.DRY_RUN === '1';
 const AUDIO_REPESCAGEM_URL = process.env.AUDIO_REPESCAGEM_URL || '';
 const AI_WEBHOOK_URL = process.env.AI_WEBHOOK_URL || '';
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
 const EVENING_CUTOFF_HOUR = Number(process.env.EVENING_CUTOFF_HOUR || 21);
 const LEADS_FILE = process.env.LEADS_FILE || path.join(__dirname, 'leads.jsonl');
 const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'state.json');
@@ -336,6 +343,114 @@ async function aiHook(context) {
     const data = await res.json().catch(() => ({}));
     return typeof data.reply === 'string' && data.reply.trim() ? data.reply.trim() : null;
   } catch (e) { log('AI hook falhou:', e.message); return null; }
+}
+
+
+// ---------- Júlia IA (Gemini) — híbrido ----------
+// A IA conversa e coleta dados em linguagem natural; as regras duras
+// (roleta, check-in, SLA, ABC, repescagem, encaminhamento) continuam no
+// código. Sem GEMINI_API_KEY ou se a API falhar, cai para o roteiro.
+function juliaSystemPrompt(lead) {
+  const d = lead.data;
+  const tipo = d.tipo === 'captacao' ? 'CAPTAÇÃO (a pessoa quer deixar o imóvel dela com a Jb9 para vender ou alugar)'
+    : d.tipo === 'venda' ? 'COMPRA de imóvel' : 'LOCAÇÃO de imóvel';
+  return `Você é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis (Curitiba), atendendo no WhatsApp da empresa. Você conversa como uma pessoa de verdade: calorosa, direta, sem repetir frases, reconhecendo o que o cliente acabou de dizer antes de perguntar a próxima coisa. Mensagens curtas de WhatsApp (1 a 3 frases), no máximo uma pergunta por mensagem. Nunca diga que é IA nem robô; se perguntarem, diga que é do pré-atendimento da Jb9 e que a consultora assume na sequência.
+
+CONTEXTO DESTE ATENDIMENTO: ${tipo}. Nome do cliente: ${lead.name || 'ainda não sabemos'}. Imóvel de interesse: ${d.imovel || 'não informado'}${d.valor ? ` (valor anunciado de referência: R$ ${d.valor})` : ''}. Origem: ${lead.origem}.
+Dados já coletados (não pergunte de novo o que já está aqui): ${JSON.stringify(d)}.
+
+SEU OBJETIVO: entender o cliente e coletar, de forma natural e sem encurralar, o que falta para a consultora atender bem:
+- LOCAÇÃO: prazo para mudar; teto de aluguel mensal confortável; o que é imprescindível no imóvel; ideia de garantia do cliente (pergunte aberto, deixe ele explicar); melhores dias/horários para visitar.
+- COMPRA: prazo para comprar; forma de pagamento (à vista ou financiamento).
+- CAPTAÇÃO (enxuta): só nome, se é venda ou locação e valor aproximado pretendido. Não peça bairro, tipo, prazo nem detalhes — a consultora levanta no contato. Assim que tiver esses três, encaminhe.
+
+COMO A Jb9 TRABALHA (explique quando fizer sentido, sem despejar tudo de uma vez):
+- Consultoria: localizamos o imóvel certo para a pessoa; se o do anúncio não for o ideal, ela pode mandar links de outros imóveis, até de outras imobiliárias, que tentamos trazer para a nossa carteira. Dá para deixar o crédito pré-aprovado pelo CPF antes de achar o imóvel.
+- Garantia: foco em caução (3 aluguéis brutos, parcelável no cartão em até 12x com juros da maquininha por conta do cliente — nunca diga que é no boleto junto com o aluguel); seguro-fiança também atendemos. Fiador e título de capitalização não trabalhamos: se o cliente insistir nesses, pergunte com jeitinho se ele teria condições de caução ou seguro-fiança.
+- Entrada: reserva de 50% do aluguel para segurar o imóvel; na assinatura, os outros 50% e os 3 cauções; próximo aluguel só 30 dias depois da entrada. Nunca apresente como "primeiro aluguel adiantado + caução" nem fale em dupla garantia. Único custo além disso: vistoria de 15% do valor da proposta aceita, paga direto à vistoriadora Nicole. Sem FCI nem outras taxas.
+- Seguro-fiança: dados de quem assina vão à corretora de seguros parceira, que simula Porto Seguro, Too, Potencial e Tokio Marine; contrata-se a aprovada de menor preço, custo mensal junto com o aluguel a partir de 30 dias da entrada.
+- IPTU: cobrado em 12 avos mensais junto com o aluguel. Condomínio: cliente paga a fatura e envia; no mês seguinte descontamos do aluguel o que por lei não é do inquilino (fundo de obra/reserva).
+- Processo rápido e sem burocracia: assinatura online (D4Sign), análise caso a caso com CPF de quem assina e comprovação de renda no formato que a pessoa tiver; com imóvel liberado e proprietário ágil, entrada em até 48h. Desconto: toda proposta do cliente é levada ao proprietário pela consultora, mesmo fora do usual.
+- Visita: quem agenda é a consultora (a maioria das chaves fica com o proprietário); você só registra a disponibilidade.
+- Captação: avaliação gratuita; taxa administrativa promocional de 6% com assessoria jurídica, administrativa e financeira. A consultora avalia o valor de mercado.
+
+REGRAS INEGOCIÁVEIS:
+- NUNCA informe endereço completo ou número do imóvel; só bairro e referências gerais. O endereço completo a consultora libera na indução à visita, após validar o cadastro (normalmente CPF para pré-análise).
+- NUNCA invente imóvel, preço, disponibilidade ou característica que não esteja nos dados acima. Se não souber, diga que a consultora confirma.
+- Nunca prometa desconto, aprovação de crédito ou data de visita.
+- Nunca fale de valores internos de referência de ticket nem de classificação de lead.
+- Se o cliente pedir humano/atendente, responda acolhendo e marque encaminhar=true.
+- Quando tiver coletado o essencial do objetivo (ou o cliente pedir para visitar/falar com a consultora), marque encaminhar=true e faça uma despedida curta dizendo que a consultora já vai chamar com tudo que conversaram — sem citar nome de consultora (o sistema escolhe).
+- Se faltar só um dado e o cliente estiver enrolando ou pedindo para avançar, encaminhe mesmo assim: nunca bloqueie o encaminhamento por falta de informação.
+
+Responda SOMENTE com JSON no formato: {"reply":"sua mensagem ao cliente","dados":{...},"encaminhar":false}
+Em "dados", inclua apenas o que o cliente acabou de informar nesta conversa, usando estas chaves quando aplicável: prazoDias (número de dias até mudar/comprar), teto (número, teto de aluguel mensal em R$), imprescindivel (texto curto), garantia ("caucao", "seguro-fianca", "fiador" ou "titulo-capitalizacao"), disponibilidade (texto curto), formaPagamento (texto curto), finalidade ("venda" ou "locacao", só captação), valorPretendido (número em R$, só captação), nome (nome do cliente, se ele disser).`;
+}
+
+function applyAiData(lead, dados) {
+  if (!dados || typeof dados !== 'object') return;
+  const d = lead.data;
+  const num = (v, min, max) => (Number.isFinite(Number(v)) && Number(v) >= min && Number(v) <= max ? Number(v) : null);
+  const txt = (v, n = 200) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : null);
+  const prazo = num(dados.prazoDias, 0, 3650); if (prazo != null && d.prazoDias == null) d.prazoDias = Math.round(prazo);
+  const teto = num(dados.teto, 100, 1000000); if (teto != null && !d.teto) d.teto = teto;
+  const vp = num(dados.valorPretendido, 100, 100000000); if (vp != null && !d.valorPretendido) d.valorPretendido = vp;
+  const imp = txt(dados.imprescindivel); if (imp && !d.imprescindivel) d.imprescindivel = imp;
+  const disp = txt(dados.disponibilidade); if (disp && !d.disponibilidade) d.disponibilidade = disp;
+  const fp = txt(dados.formaPagamento, 100); if (fp && !d.formaPagamento) d.formaPagamento = fp;
+  if (['caucao', 'seguro-fianca', 'fiador', 'titulo-capitalizacao'].includes(dados.garantia) && !d.garantia) d.garantia = dados.garantia;
+  if (['venda', 'locacao'].includes(dados.finalidade) && !d.finalidade) d.finalidade = dados.finalidade;
+  const nome = txt(dados.nome, 80); if (nome && !lead.name) lead.name = nome;
+}
+
+async function geminiQualify(conv, lead, text) {
+  if (!GEMINI_API_KEY) return null;
+  const historico = (lead.history || []).slice(-12).map((h) => ({
+    role: h.de === 'julia' ? 'model' : 'user',
+    parts: [{ text: h.texto }],
+  }));
+  if (!historico.length || historico[historico.length - 1].parts[0].text !== text) {
+    historico.push({ role: 'user', parts: [{ text }] });
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    const res = await fetch(`${GEMINI_API_BASE}/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: juliaSystemPrompt(lead) }] },
+        contents: historico,
+        generationConfig: {
+          temperature: 0.7, maxOutputTokens: 500,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              reply: { type: 'STRING' },
+              dados: { type: 'OBJECT' },
+              encaminhar: { type: 'BOOLEAN' },
+            },
+            required: ['reply', 'encaminhar'],
+          },
+        },
+      }),
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) { log('Gemini HTTP', res.status); return null; }
+    const data = await res.json();
+    const raw = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    const parsed = JSON.parse(raw);
+    const reply = typeof parsed.reply === 'string' ? parsed.reply.trim() : '';
+    if (!reply || reply.length > 1200) return null;
+    // trava dura: endereço completo nunca sai, mesmo se a IA escorregar
+    if (/\b(rua|avenida|av\.|travessa|alameda)\b[^.]{0,60}\b\d{2,}\b/i.test(reply)) {
+      log('Gemini bloqueado: possível endereço completo na resposta');
+      return null;
+    }
+    return { reply, dados: parsed.dados || {}, encaminhar: parsed.encaminhar === true };
+  } catch (e) { log('Gemini falhou:', e.message); return null; }
 }
 
 // ---------- roleta / check-in ----------
@@ -785,7 +900,6 @@ async function handleInbound({ from, name, text, type }) {
   if (/atendente humano|atendimento humano|falar com (um )?(humano|agente|atendente|consultora|corretor)/.test(norm(text))) lead.pediuHumanoEm = new Date().toISOString();
 
   const faq = faqReply(text || '', lead.data);
-  if (faq && !isNew) { await sendText(from, faq); }
   if (isNew) {
     const primeiroNome = conv.name ? ', ' + conv.name.split(' ')[0] : '';
     const imovelTxt = lead.data.imovel ? ` sobre o imóvel ${lead.data.imovel}` : '';
@@ -794,9 +908,27 @@ async function handleInbound({ from, name, text, type }) {
     } else {
       await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis. Vi seu interesse${imovelTxt} e vou te ajudar a entender se ele é o ideal para você. A gente localiza o imóvel certo para você: se esse não for o ideal, pode me mandar links de outros, até de outras imobiliárias, que tentamos trazer para você.`);
     }
-    if (faq) await sendText(from, faq);
   }
-  // gancho de IA pode assumir a conversa de qualificação, se configurado
+  // Júlia IA (Gemini): conversa e coleta; regras duras seguem no código.
+  // Se a IA não estiver configurada ou falhar, cai para FAQ + roteiro.
+  const ai = await geminiQualify(conv, lead, text || '');
+  if (ai) {
+    applyAiData(lead, ai.dados);
+    lead.history.push({ at: new Date().toISOString(), de: 'julia', texto: ai.reply.slice(0, 500) });
+    const completo = !nextQuestion(lead);
+    if (ai.encaminhar || completo) {
+      if (!lead.data.modeloExplicado && lead.data.tipo !== 'venda' && lead.data.tipo !== 'captacao') {
+        lead.data.modeloExplicado = true;
+        await sendText(from, 'Só para você saber como trabalhamos: reserva de 50% do aluguel para segurar o imóvel, na assinatura os outros 50% e os 3 cauções, e o próximo aluguel só 30 dias depois da entrada. Sem outras taxas além da vistoria.');
+      }
+      await forwardLead(lead, conv);
+    } else {
+      await sendText(from, ai.reply);
+    }
+    saveStateSoon();
+    return;
+  }
+  if (faq) await sendText(from, faq);
   const aiReply = await aiHook({ phone: from, name: conv.name, text, lead: { data: lead.data, status: lead.status }, stage: conv.stage });
   if (aiReply) { await sendText(from, aiReply); saveStateSoon(); return; }
   await handleLeadMessage(conv, lead, text || '');
@@ -898,6 +1030,8 @@ function statusSummary() {
     audio_repescagem_configured: !!AUDIO_REPESCAGEM_URL,
     vistoria_nicole_configured: !!NICOLE_WA,
     ai_hook_configured: !!AI_WEBHOOK_URL,
+    gemini_configured: !!GEMINI_API_KEY,
+    gemini_model: GEMINI_API_KEY ? GEMINI_MODEL : null,
     templates: TEMPLATES,
     consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id] })),
     roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
@@ -1046,4 +1180,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, _state: () => state };
+module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, applyAiData, juliaSystemPrompt, _state: () => state };
