@@ -453,11 +453,11 @@ async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'rol
 function nextQuestion(lead) {
   const d = lead.data;
   if (d.tipo === 'captacao') {
+    // Captação enxuta (Jean, 2026-12-12): só nome/contato, se é venda ou
+    // locação e valor aproximado; o resto a consultora levanta no contato.
+    if (!lead.name) return { stage: 'nome', text: 'Como posso te chamar?' };
     if (!d.finalidade) return { stage: 'finalidade', text: 'Você quer vender ou alugar esse imóvel?' };
-    if (!d.bairro) return { stage: 'bairro', text: 'Em qual bairro fica o imóvel?' };
-    if (!d.tipoImovel) return { stage: 'tipo_imovel', text: 'É casa, apartamento, sobrado, comercial? Me conta um pouco dele (quartos, vagas, tamanho).' };
-    if (!d.valorPretendido) return { stage: 'valor_pretendido', text: d.finalidade === 'venda' ? 'Você já tem um valor em mente para a venda?' : 'Você já tem um valor de aluguel em mente?' };
-    if (d.prazoDias == null) return { stage: 'prazo', text: 'E me conta, você está com pressa para resolver ou dá para ir com calma?' };
+    if (!d.valorPretendido) return { stage: 'valor_pretendido', text: d.finalidade === 'venda' ? 'E você já tem um valor aproximado em mente para a venda?' : 'E você já tem um valor aproximado de aluguel em mente?' };
     return null;
   }
   if (d.tipo === 'venda') {
@@ -483,6 +483,7 @@ async function handleLeadMessage(conv, lead, text) {
   if (conv.stage === 'imprescindivel' && !d.imprescindivel && !ehPergunta && text.trim().length > 2) d.imprescindivel = text.trim().slice(0, 200);
   if (conv.stage === 'disponibilidade' && !d.disponibilidade && !ehPergunta) d.disponibilidade = text.trim().slice(0, 200);
   if (conv.stage === 'forma_pagamento' && !d.formaPagamento) d.formaPagamento = text.trim().slice(0, 100);
+  if (conv.stage === 'nome' && !lead.name && !ehPergunta && text.trim().length > 1) lead.name = text.trim().slice(0, 80);
   if (conv.stage === 'finalidade' && !d.finalidade) {
     if (/\bvender|venda\b/.test(t)) d.finalidade = 'venda';
     else if (/\balugar|locacao|aluguel\b/.test(t)) d.finalidade = 'locacao';
@@ -516,7 +517,7 @@ async function handleLeadMessage(conv, lead, text) {
     // explica o modelo antes de encaminhar (se ainda não explicou)
     if (!d.modeloExplicado && d.tipo === 'captacao') {
       d.modeloExplicado = true;
-      await sendText(lead.phone, 'A avaliação do seu imóvel é gratuita e a taxa administrativa está promocional em 6%, já com assessoria jurídica, administrativa e financeira. A consultora avalia o valor de mercado e já te explica como a gente divulga e conduz tudo.');
+      await sendText(lead.phone, `${d.valorPretendido ? `Certo, em torno de R$ ${d.valorPretendido.toLocaleString('pt-BR')}. ` : ''}A avaliação do seu imóvel é gratuita e a taxa administrativa está promocional em 6%, já com assessoria jurídica, administrativa e financeira. A consultora avalia o valor de mercado e já te explica como a gente divulga e conduz tudo.`);
     }
     if (!d.modeloExplicado && d.tipo !== 'venda' && d.tipo !== 'captacao') {
       d.modeloExplicado = true;
@@ -789,7 +790,7 @@ async function handleInbound({ from, name, text, type }) {
     const primeiroNome = conv.name ? ', ' + conv.name.split(' ')[0] : '';
     const imovelTxt = lead.data.imovel ? ` sobre o imóvel ${lead.data.imovel}` : '';
     if (lead.data.tipo === 'captacao') {
-      await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis${lead.origem === 'instagram' ? ', vi que você veio pelo nosso Instagram' : ''}. Que bom que quer deixar seu imóvel com a gente! Vou te fazer algumas perguntas rápidas e já passo para a consultora avaliar.`);
+      await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis${lead.origem === 'instagram' ? ', vi que você veio pelo nosso Instagram' : ''}. Que bom que quer deixar seu imóvel com a gente! Só preciso de duas informações rapidinhas e já passo para a consultora te chamar.`);
     } else {
       await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis. Vi seu interesse${imovelTxt} e vou te ajudar a entender se ele é o ideal para você. A gente localiza o imóvel certo para você: se esse não for o ideal, pode me mandar links de outros, até de outras imobiliárias, que tentamos trazer para você.`);
     }
