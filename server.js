@@ -49,6 +49,10 @@ const SETORES = {
   financeiro: { nome: 'Financeiro', wa: '554135030439' },
 };
 const JEAN_COMERCIAL_NOVO = '554187174779';
+// Nicole, vistoriadora Jb9: contato vem de variável de ambiente no Railway
+// (NICOLE_WA, só dígitos com DDI). Sem ela, dúvidas de vistoria viram recado
+// para o Jean no Comercial Novo até o contato ser vinculado.
+const NICOLE_WA = (process.env.NICOLE_WA || '').replace(/\D/g, '');
 const JEAN_PESSOAL = '554198094997';
 
 const TEMPLATES = {
@@ -195,15 +199,32 @@ function saveLead(lead) {
 // ---------- extração de dados da conversa ----------
 function extractData(text, data = {}) {
   const t = norm(text);
+  // Origem Instagram: links da bio do @jb9imoveis chegam com [IG-BIO] e
+  // palavra-chave ALUGAR / COMPRAR / AVALIAR (vender ou alugar meu imóvel).
+  if (/\[ig-bio\]/i.test(text || '') || /\binstagram\b/.test(t)) {
+    data.canal = 'instagram';
+  }
+  if (/\[ig-bio\]\s*avaliar\b/i.test(text || '')
+      || /\b(avaliar|vender|alugar) (o )?meu imovel\b/.test(t)
+      || /\bquero (vender|anunciar|deixar)\b/.test(t)
+      || /\b(captacao|angariacao)\b/.test(t)) {
+    data.tipo = 'captacao';
+    // "vender ou alugar" (link da bio): finalidade fica aberta, Júlia pergunta
+    if (/\bvender\b/.test(t) && !/\balugar\b/.test(t)) data.finalidade = data.finalidade || 'venda';
+    if (/\balugar\b/.test(t) && !/\bvender\b/.test(t)) data.finalidade = data.finalidade || 'locacao';
+  }
   const code = String(text || '').toUpperCase().match(/\b(CA|AP|PT|SO|TE)\d{5}\b/);
   if (code) data.imovel = code[0];
   const link = String(text || '').match(/https?:\/\/\S+/);
   if (link) data.link = link[0];
-  if (/\b(alugar|locacao|aluguel)\b/.test(t)) data.tipo = 'locacao';
-  if (/\b(comprar|compra|venda|financiar|financiamento)\b/.test(t) && !/aluguel/.test(t)) data.tipo = data.tipo || 'venda';
+  if (data.tipo !== 'captacao') {
+    if (/\b(alugar|locacao|aluguel)\b/.test(t)) data.tipo = 'locacao';
+    if (/\b(comprar|compra|venda|financiar|financiamento)\b/.test(t) && !/aluguel/.test(t)) data.tipo = data.tipo || 'venda';
+  }
   // valor: "5 mil", "4,5 mil", "R$ 4.400", "4400"
-  let m = t.match(/(\d+(?:[.,]\d+)?)\s*mil\b/);
-  if (m) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000);
+  let m = t.match(/(\d+(?:[.,]\d+)?)\s*milh(?:ao|oes)\b/);
+  if (m) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000000);
+  else if ((m = t.match(/(\d+(?:[.,]\d+)?)\s*mil\b/))) data.valor = Math.round(parseFloat(m[1].replace(',', '.')) * 1000);
   else if ((m = t.match(/r\$\s*([\d.]+(?:,\d{2})?)/))) data.valor = Math.round(parseFloat(m[1].replace(/\./g, '').replace(',', '.')));
   // prazo para mudar (dias)
   if (/\b(hoje|amanha|imediato|urgente|o quanto antes)\b/.test(t)) data.prazoDias = 1;
@@ -226,6 +247,14 @@ function extractData(text, data = {}) {
 // A: R$5 mil+ e mudança em até 1 semana · B: R$5 mil+ dentro do mês, ou
 // R$3-5 mil com prazo curto · C: resto / garantia incompatível sem abertura.
 function classifyABC(data) {
+  if (data.tipo === 'captacao') {
+    const ticket = data.finalidade === 'venda' ? 500000 : 3000;
+    const v = data.valorPretendido || data.valor || 0;
+    const prazo = data.prazoDias ?? 999;
+    if (v >= ticket && prazo <= 14) return 'A';
+    if (v >= ticket || prazo <= 14) return 'B';
+    return 'C';
+  }
   const valor = data.teto || data.valor || 0;
   const prazo = data.prazoDias ?? 999;
   if ((data.garantia === 'fiador' || data.garantia === 'titulo-capitalizacao') && !data.aberturaCaucao) return 'C';
@@ -240,12 +269,20 @@ function triage(text) {
   const t = norm(text);
   if (/\b(parar|pare|sair|remover|nao quero mais|nao me chama|descadastrar)\b/.test(t)) return 'optout';
   if (/\b(falar com o jean|falar com jean|com o dono|proprietario da imobiliaria|recado (para|pro) (o )?jean)\b/.test(t)) return 'recado_jean';
+  const captacao = /\[ig-bio\]\s*(avaliar|vender)\b/i.test(text || '')
+    || /\b(avaliar|vender|alugar) (o )?meu imovel\b/.test(t)
+    || /\bquero (vender|anunciar|deixar) (meu |um |o )?imovel\b/.test(t)
+    || /\b(captacao|angariacao)\b/.test(t);
+  if (captacao) return 'lead';
+  const vistoria = /\bvistoria\b/.test(t)
+    && /\b(duvida|agendar|quando|problema|laudo|saida|entrada|reclamacao|contestar|foto|relatorio)\b/.test(t);
   const financeiro = /\b(boleto|segunda via|2a via|pagamento|pagar|atraso|atrasado|repasse|comprovante|financeiro|quando (vou|vai) receber|receber o aluguel|fatura|deposito|pix)\b/.test(t);
   const administrativo = /\b(reparo|manutencao|vazamento|quebrou|conserto|renovacao|rescisao|administrativo|vistoria de saida|entrega de chaves)\b/.test(t);
   const leadForte = /\b(quero alugar|quero comprar|tenho interesse|mais informacoes|quero visitar|vi (esse|este|o) (imovel|anuncio))\b/.test(t)
     || /\b(CA|AP|PT|SO|TE)\d{5}\b/i.test(text || '') || /https?:\/\//.test(text || '');
   const lead = leadForte || /\b(alugar|comprar|imovel|apartamento|casa|studio|sobrado|visita|anuncio|portal)\b/.test(t);
   // assunto de setor ganha de menção genérica a imóvel ("aluguel da casa grande")
+  if (vistoria && !leadForte) return 'vistoria';
   if (financeiro && !leadForte) return 'financeiro';
   if (administrativo && !leadForte) return 'administrativo';
   if (lead) return 'lead';
@@ -263,7 +300,11 @@ function faqReply(text) {
   if (/seguro.?fianca|como funciona o seguro/.test(t))
     return 'No seguro-fiança a gente pega os dados de quem vai assinar o contrato e envia para a corretora de seguros que nos atende, que simula em todas as seguradoras (Porto Seguro, Too, Potencial e Tokio Marine). A que aprovar com o menor valor é a que informamos e contratamos, a cobertura é praticamente a mesma. O valor é mensal, cobrado junto com o aluguel, 30 dias depois da entrada.';
   if (/caucao|garantia/.test(t) && /como|quanto|funciona|valor/.test(t))
-    return 'Nosso foco é caução: são 3 aluguéis brutos, e pode parcelar no cartão em até 12x (juros da maquininha por conta do cliente). Funciona assim: reserva de 50% do aluguel para segurar o imóvel, na assinatura os outros 50% e os 3 cauções, e o próximo aluguel só vence 30 dias depois da entrada. Fora isso, só a vistoria (15% do valor da proposta aceita), sem outras taxas.';
+    return 'Nosso foco é caução: são 3 aluguéis brutos, e pode parcelar no cartão em até 12x (juros da maquininha por conta do cliente; não é no boleto junto com o aluguel). Funciona assim: reserva de 50% do aluguel para segurar o imóvel, na assinatura os outros 50% e os 3 cauções, e o próximo aluguel só vence 30 dias depois da entrada. Fora isso, só a vistoria (15% do valor da proposta aceita), sem outras taxas.';
+  if (/vistoria/.test(t) && /quanto|valor|preco|custa/.test(t))
+    return 'A vistoria é 15% do valor da proposta aceita, paga direto para a vistoriadora. Quem faz é a Nicole, nossa vistoriadora; qualquer dúvida sobre a vistoria em si eu direciono para ela.';
+  if (/voces (tem|trabalham com|so tem)|outro imovel|outros imoveis|link de outro/.test(t))
+    return 'A gente trabalha como consultoria imobiliária: nosso trabalho é localizar o imóvel certo para você, não só esse do anúncio. Se ele não for o ideal, pode me mandar links de outros imóveis, até de outras imobiliárias, que tentamos trazer para a nossa carteira e alugar para você no nosso modelo.';
   if (/iptu/.test(t))
     return 'O IPTU a gente cobra em 12 avos por mês, junto com o aluguel: soma o total do ano e divide em 12, e repassa ao proprietário junto com o repasse dele.';
   if (/condominio/.test(t) && /como|quem paga|funciona/.test(t))
@@ -350,7 +391,11 @@ function scheduleFollowups(lead) {
 function leadSummary(lead) {
   const d = lead.data;
   const linhas = [
-    `Lead ${lead.abc ? `[${lead.abc}] ` : ''}${d.imovel || ''} — ${d.tipo === 'venda' ? 'compra' : 'locação'}`,
+    `Lead ${lead.abc ? `[${lead.abc}] ` : ''}${d.imovel || ''} — ${d.tipo === 'captacao' ? 'captação (quer deixar imóvel)' : d.tipo === 'venda' ? 'compra' : 'locação'}`,
+    d.tipo === 'captacao' && d.finalidade ? `Finalidade: ${d.finalidade === 'venda' ? 'vender' : 'alugar'} o imóvel dele` : null,
+    d.bairro ? `Bairro do imóvel: ${d.bairro}` : null,
+    d.tipoImovel ? `Tipo do imóvel: ${d.tipoImovel}` : null,
+    d.valorPretendido ? `Valor pretendido: R$ ${d.valorPretendido.toLocaleString('pt-BR')}` : null,
     `Nome: ${lead.name || 'não informado'}`,
     `WhatsApp: +${lead.phone} (https://wa.me/${lead.phone})`,
     d.email ? `E-mail: ${d.email}` : null,
@@ -361,7 +406,7 @@ function leadSummary(lead) {
     d.imprescindivel ? `Imprescindível: ${d.imprescindivel}` : null,
     d.garantia ? `Garantia (ideia do cliente): ${d.garantia}` : null,
     d.disponibilidade ? `Disponibilidade p/ visita: ${d.disponibilidade}` : null,
-    `Origem: ${lead.origem} · chegou ${new Date(lead.createdAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`,
+    `Origem: ${lead.origem}${d.canal === 'instagram' ? ' (Instagram @jb9imoveis)' : ''} · chegou ${new Date(lead.createdAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`,
   ].filter(Boolean);
   return linhas.join('\n');
 }
@@ -386,14 +431,15 @@ async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'rol
   // Aviso curto à consultora (modelo utilidade + botão OK abre janela 24h;
   // detalhes completos vão em texto livre depois do OK dela)
   await sendTemplate(consultora.wa, TEMPLATES.novo_lead_consultora,
-    [consultora.nome, lead.name || 'cliente', lead.data.imovel || 'imóvel de interesse']);
+    [consultora.nome, lead.name || 'cliente', lead.data.imovel || (lead.data.tipo === 'captacao' ? 'captação de imóvel' : 'imóvel de interesse')]);
   // Aviso ao Jean no Comercial Novo: só quem + hora
   await sendText(JEAN_COMERCIAL_NOVO, `Lead encaminhado para ${consultora.nome} às ${horaSP()}.`);
   const { hour } = spParts();
   const foraHorario = hour >= EVENING_CUTOFF_HOUR || hour < 9;
+  const sequencia = lead.data.tipo === 'captacao' ? 'avaliar seu imóvel e combinar os próximos passos' : 'dar sequência e agendar a visita';
   await sendText(lead.phone, foraHorario
-    ? `Pronto! Passei seu atendimento para a nossa consultora ${consultora.nome}, com tudo que conversamos. Ela te chama amanhã no primeiro horário para dar sequência e agendar a visita.`
-    : `Pronto! Passei seu atendimento para a nossa consultora ${consultora.nome}, com tudo que conversamos. Ela já te chama por aqui para dar sequência e agendar a visita.`);
+    ? `Pronto! Passei seu atendimento para a nossa consultora ${consultora.nome}, com tudo que conversamos. Ela te chama amanhã no primeiro horário para ${sequencia}.`
+    : `Pronto! Passei seu atendimento para a nossa consultora ${consultora.nome}, com tudo que conversamos. Ela já te chama por aqui para ${sequencia}.`);
   log('Lead encaminhado:', lead.id, '->', consultora.nome, `(${motivo})`, 'ABC', lead.abc);
   return consultora;
 }
@@ -401,6 +447,14 @@ async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'rol
 // ---------- qualificação (Júlia) ----------
 function nextQuestion(lead) {
   const d = lead.data;
+  if (d.tipo === 'captacao') {
+    if (!d.finalidade) return { stage: 'finalidade', text: 'Você quer vender ou alugar esse imóvel?' };
+    if (!d.bairro) return { stage: 'bairro', text: 'Em qual bairro fica o imóvel?' };
+    if (!d.tipoImovel) return { stage: 'tipo_imovel', text: 'É casa, apartamento, sobrado, comercial? Me conta um pouco dele (quartos, vagas, tamanho).' };
+    if (!d.valorPretendido) return { stage: 'valor_pretendido', text: d.finalidade === 'venda' ? 'Você já tem um valor em mente para a venda?' : 'Você já tem um valor de aluguel em mente?' };
+    if (d.prazoDias == null) return { stage: 'prazo', text: 'E qual sua urgência: precisa resolver logo ou está sem pressa?' };
+    return null;
+  }
   if (d.tipo === 'venda') {
     if (d.prazoDias == null) return { stage: 'prazo', text: 'Para eu te ajudar do melhor jeito: você tem prazo para comprar, ou está pesquisando com calma?' };
     if (!d.formaPagamento) return { stage: 'forma_pagamento', text: 'E a compra seria à vista ou financiada? Se for financiamento, a gente já pode deixar sua análise pré-aprovada.' };
@@ -422,6 +476,13 @@ async function handleLeadMessage(conv, lead, text) {
   if (conv.stage === 'imprescindivel' && !d.imprescindivel && text.trim().length > 2) d.imprescindivel = text.trim().slice(0, 200);
   if (conv.stage === 'disponibilidade' && !d.disponibilidade) d.disponibilidade = text.trim().slice(0, 200);
   if (conv.stage === 'forma_pagamento' && !d.formaPagamento) d.formaPagamento = text.trim().slice(0, 100);
+  if (conv.stage === 'finalidade' && !d.finalidade) {
+    if (/\bvender|venda\b/.test(t)) d.finalidade = 'venda';
+    else if (/\balugar|locacao|aluguel\b/.test(t)) d.finalidade = 'locacao';
+  }
+  if (conv.stage === 'bairro' && !d.bairro && text.trim().length > 2) d.bairro = text.trim().slice(0, 120);
+  if (conv.stage === 'tipo_imovel' && !d.tipoImovel && text.trim().length > 2) d.tipoImovel = text.trim().slice(0, 200);
+  if (conv.stage === 'valor_pretendido' && !d.valorPretendido && d.valor) d.valorPretendido = d.valor;
   if ((d.garantia === 'fiador' || d.garantia === 'titulo-capitalizacao') && !d.aberturaCaucao && !d.garantiaChecada) {
     d.garantiaChecada = true;
     conv.stage = 'abertura_caucao';
@@ -446,7 +507,11 @@ async function handleLeadMessage(conv, lead, text) {
   const q = nextQuestion(lead);
   if (!q || querEncaminhar) {
     // explica o modelo antes de encaminhar (se ainda não explicou)
-    if (!d.modeloExplicado && d.tipo !== 'venda') {
+    if (!d.modeloExplicado && d.tipo === 'captacao') {
+      d.modeloExplicado = true;
+      await sendText(lead.phone, 'Trabalhamos com consultoria imobiliária e nossa carteira de locação parte de R$ 3 mil/mês e a de venda de R$ 500 mil. A consultora avalia seu imóvel, o valor de mercado e já te explica como a gente divulga e conduz tudo.');
+    }
+    if (!d.modeloExplicado && d.tipo !== 'venda' && d.tipo !== 'captacao') {
       d.modeloExplicado = true;
       await sendText(lead.phone, 'Só para você saber como trabalhamos: reserva de 50% do aluguel para segurar o imóvel, na assinatura os outros 50% e os 3 cauções, e o próximo aluguel só 30 dias depois da entrada. Sem outras taxas além da vistoria. Se esse imóvel não for o ideal, pode me mandar links de outros, até de outras imobiliárias, que a gente tenta trazer para você.');
     }
@@ -609,6 +674,18 @@ async function handleInbound({ from, name, text, type }) {
   }
   if (conv.optOut && kind !== 'lead') return;
 
+  if (kind === 'vistoria') {
+    state.sectorRoutings.push({ at: new Date().toISOString(), setor: 'vistoria', from, name: conv.name, text });
+    saveStateSoon();
+    await sendText(from, `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Dúvida de vistoria é com a Nicole, nossa vistoriadora: já passei seu recado para ela com seu telefone, e ela te retorna.`);
+    if (NICOLE_WA) {
+      await sendText(NICOLE_WA, `Dúvida de vistoria (WhatsApp da empresa):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
+    } else {
+      await sendText(JEAN_COMERCIAL_NOVO, `Dúvida de vistoria para a Nicole (contato dela ainda não vinculado na Júlia):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
+    }
+    log('Triagem -> vistoria (Nicole)', from, NICOLE_WA ? 'direto' : 'via Jean');
+    return;
+  }
   if (kind === 'financeiro' || kind === 'administrativo') {
     const setor = SETORES[kind];
     state.sectorRoutings.push({ at: new Date().toISOString(), setor: kind, from, name: conv.name, text });
@@ -662,7 +739,8 @@ async function handleInbound({ from, name, text, type }) {
   let lead = existing && existing.status !== 'encaminhado' ? existing : null;
   const isNew = !lead;
   if (isNew) {
-    lead = newLead(from, conv.name, extractData(text || '', {}));
+    const dadosIniciais = extractData(text || '', {});
+    lead = newLead(from, conv.name, dadosIniciais, dadosIniciais.canal === 'instagram' ? 'instagram' : 'whatsapp');
     conv.leadId = lead.id;
     conv.stage = 'novo';
   } else {
@@ -678,7 +756,11 @@ async function handleInbound({ from, name, text, type }) {
   if (isNew) {
     const primeiroNome = conv.name ? ', ' + conv.name.split(' ')[0] : '';
     const imovelTxt = lead.data.imovel ? ` sobre o imóvel ${lead.data.imovel}` : '';
-    await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis. Vi seu interesse${imovelTxt} e vou te ajudar a entender se ele é o ideal para você.`);
+    if (lead.data.tipo === 'captacao') {
+      await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis${lead.origem === 'instagram' ? ', vi que você veio pelo nosso Instagram' : ''}. Que bom que quer deixar seu imóvel com a gente! Vou te fazer algumas perguntas rápidas e já passo para a consultora avaliar.`);
+    } else {
+      await sendText(from, `Olá${primeiroNome}! Aqui é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis. Vi seu interesse${imovelTxt} e vou te ajudar a entender se ele é o ideal para você. A gente localiza o imóvel certo para você: se esse não for o ideal, pode me mandar links de outros, até de outras imobiliárias, que tentamos trazer para você.`);
+    }
     if (faq) await sendText(from, faq);
   }
   // gancho de IA pode assumir a conversa de qualificação, se configurado
@@ -781,6 +863,7 @@ function statusSummary() {
     whatsapp_token_configured: !!WHATSAPP_TOKEN, // nunca expor o valor
     phone_number_id: PHONE_NUMBER_ID,
     audio_repescagem_configured: !!AUDIO_REPESCAGEM_URL,
+    vistoria_nicole_configured: !!NICOLE_WA,
     ai_hook_configured: !!AI_WEBHOOK_URL,
     templates: TEMPLATES,
     consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id] })),
