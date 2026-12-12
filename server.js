@@ -551,6 +551,11 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia mariana franciele')) {
+    await sendText(CONSULTORAS[0].wa, 'Lead novo (e-mail Zap) — Mariana Magnus, (48) 99691-3941, maarimagnus@gmail.com. CA00633 Tingui, R$ 4.400/mês. Buscando há 1 dia, 4 imóveis vistos.');
+    await sendText(from, 'Mariana enviada para a Franciele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia carlos pamela franciele')) {
     await sendText(CONSULTORAS[0].wa, 'Lead novo (e-mail Zap) — Carlos Silva, (19) 99334-8650, cafersilva81@gmail.com. CA00628 Novo Mundo, R$ 7.800/mês.');
     await sendText(CONSULTORAS[0].wa, 'Lead novo (e-mail Zap) — Pamela Alves, (41) 98508-4785, pamela.alves.castro@gmail.com. CA00636 Atuba, R$ 4.580/mês. Buscando há 9 dias, 61 imóveis vistos.');
