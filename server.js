@@ -81,6 +81,7 @@ const TEMPLATES = {
   repescagem_dia3: 'repescagem_dia3',          // marketing
   repescagem_dia7: 'repescagem_dia7',          // marketing
   repescagem_dia14: 'repescagem_dia14',        // marketing
+  primeiro_contato_email: 'lead_email_primeiro_contato', // marketing, aprovado 13/12
 };
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
@@ -1277,7 +1278,7 @@ const server = http.createServer((req, res) => {
         state.conversations[phone]={name:b.nome||null,leadId:lead.id,stage:'novo',lastAt:new Date().toISOString()};
         saveStateSoon();
         const nome=(b.nome||'tudo bem').split(' ')[0];
-        await sendTemplate(phone,TEMPLATES.repescagem_dia3,[nome,b.imovel||'imóvel de interesse']);
+        await sendTemplate(phone,TEMPLATES.primeiro_contato_email,[nome,b.link||b.imovel||'imóvel de interesse']);
         res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,lead:lead.id}));
       } catch(e){res.writeHead(500,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,erro:e.message}));}
     });
