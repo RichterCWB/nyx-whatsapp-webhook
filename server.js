@@ -1150,6 +1150,7 @@ function statusSummary() {
     consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id] })),
     roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
     leads_total: leads.length,
+    leads_detalhe: leads.map(l=>({nome:l.data?.nome||l.name||null,telefone:l.phone,status:l.status,fase:(state.conversations[l.phone]||{}).stage||null,ultima_interacao:l.updatedAt||l.createdAt||null,consultora:l.consultora||null})),
     leads_por_status: byStatus,
     conversas: Object.keys(state.conversations).length,
     recados_jean: state.recados.length,
