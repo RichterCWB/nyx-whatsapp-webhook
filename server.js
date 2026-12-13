@@ -877,6 +877,11 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia erielton')) {
+    await sendText(CONSULTORAS[0].wa, 'Lead novo (Imovelweb) — Erielton Santtos, (41) 99772-3226, erieltondsantos@gmail.com. CA00637 São Braz (R$ 4.250 aluguel / R$ 960.000 venda). Chegou hoje 11h41 e a qualificação foi interrompida por reinício do servidor antes da persistência. O texto do portal diz venda, mas o link é de aluguel — confirmar com ele. Pode chamar, por favor?');
+    await sendText(from, 'Erielton enviado para a Franciele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('pede checkin')) {
     for (const c of CONSULTORAS) await sendTemplate(c.wa, TEMPLATES.checkin, [c.nome]);
     await sendText(from, 'Check-in pedido para Franciele e Isabele.');
