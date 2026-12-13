@@ -45,10 +45,17 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-12-diferenciais-proprietario-2';
+const JULIA_VERSAO = '2026-12-13-silencio-qualificacao-30min';
+// Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
+// responder -> encaminha com o que já foi coletado, sem fechar a conversa.
+const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 30);
 const EVENING_CUTOFF_HOUR = Number(process.env.EVENING_CUTOFF_HOUR || 21);
 const LEADS_FILE = process.env.LEADS_FILE || path.join(__dirname, 'leads.jsonl');
-const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'state.json');
+// Estado persistente: se houver volume montado em /data (Railway Volume),
+// o estado vive lá e sobrevive a redeploy/restart; senão, arquivo local.
+const STATE_DIR = process.env.STATE_DIR || (fs.existsSync('/data') ? '/data' : __dirname);
+const STATE_FILE = process.env.STATE_FILE || path.join(STATE_DIR, 'state.json');
+const STATE_PERSISTENT = STATE_FILE.startsWith('/data/');
 const TICK_MS = Number(process.env.TICK_MS || 30000);
 
 // Contatos Jb9 (vcf enviados pelo Jean, 2026-12-11). wa_id sem o 9 quando a
@@ -127,6 +134,7 @@ let saveTimer = null;
 function saveState() {
   // escrita atômica: tmp + rename
   try {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
     const tmp = STATE_FILE + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
     fs.renameSync(tmp, STATE_FILE);
@@ -868,6 +876,11 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('pede checkin')) {
+    for (const c of CONSULTORAS) await sendTemplate(c.wa, TEMPLATES.checkin, [c.nome]);
+    await sendText(from, 'Check-in pedido para Franciele e Isabele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia mariana franciele')) {
     await sendText(CONSULTORAS[0].wa, 'Lead novo (e-mail Zap) — Mariana Magnus, (48) 99691-3941, maarimagnus@gmail.com. CA00633 Tingui, R$ 4.400/mês. Buscando há 1 dia, 4 imóveis vistos.');
     await sendText(from, 'Mariana enviada para a Franciele.');
@@ -1100,6 +1113,16 @@ async function tick(now = new Date()) {
       await forwardLead(lead, conv, { motivo: 'pediu humano' });
       continue;
     }
+    // Silêncio na qualificação: demorou a responder -> encaminha com o que
+    // já foi coletado para não ficar sem diálogo (Jean, 2026-12-13).
+    if (lead.status === 'em_qualificacao' && lead.lastInboundAt
+        && (now - new Date(lead.lastInboundAt)) >= QUALIF_STALL_MIN * 60000) {
+      const conv = state.conversations[normalizeWa(lead.phone)];
+      lead.encaminhadoPorSilencio = { em: now.toISOString(), aposMin: QUALIF_STALL_MIN, fase: conv?.stage || null };
+      log('Silêncio na qualificação: encaminhando lead', lead.id);
+      await forwardLead(lead, conv, { motivo: `silêncio ${QUALIF_STALL_MIN} min na qualificação` });
+      continue;
+    }
     // repescagem
     if (lead.status === 'em_qualificacao') {
       for (const f of lead.followups) {
@@ -1143,6 +1166,7 @@ function statusSummary() {
     vistoria_nicole_configured: !!NICOLE_WA,
     ai_hook_configured: !!AI_WEBHOOK_URL,
     gemini_configured: !!GEMINI_API_KEY,
+    estado_persistente: STATE_PERSISTENT,
     gemini_model: GEMINI_API_KEY ? GEMINI_MODEL : null,
     julia_versao: JULIA_VERSAO,
     gemini_uso: geminiUsageSummary(),
@@ -1150,7 +1174,22 @@ function statusSummary() {
     consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id] })),
     roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
     leads_total: leads.length,
-    leads_detalhe: leads.map(l=>({nome:l.data?.nome||l.name||null,telefone:l.phone,status:l.status,fase:(state.conversations[l.phone]||{}).stage||null,ultima_interacao:l.updatedAt||l.createdAt||null,consultora:l.consultora||null})),
+    leads_detalhe: leads.map(l=>{
+      const conv = state.conversations[normalizeWa(l.phone)] || {};
+      const lastIn = l.lastInboundAt ? new Date(l.lastInboundAt) : null;
+      return {
+        nome: l.data?.nome || l.name || null,
+        telefone: l.phone,
+        status: l.status,
+        fase: conv.stage || null,
+        ultima_interacao: l.updatedAt || l.createdAt || null,
+        ultima_mensagem_cliente: l.lastInboundAt || null,
+        minutos_sem_responder: lastIn ? Math.floor((Date.now() - lastIn) / 60000) : null,
+        dados_coletados: Object.fromEntries(Object.entries(l.data || {}).filter(([, v]) => v !== null && v !== undefined && v !== '')),
+        encaminhado_por_silencio: l.encaminhadoPorSilencio || null,
+        consultora: l.consultora || null,
+      };
+    }),
     leads_por_status: byStatus,
     conversas: Object.keys(state.conversations).length,
     recados_jean: state.recados.length,
