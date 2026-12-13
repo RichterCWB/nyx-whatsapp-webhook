@@ -45,10 +45,10 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-13-silencio-qualificacao-30min';
+const JULIA_VERSAO = '2026-12-13-silencio-qualificacao-10min';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
-const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 30);
+const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
 const EVENING_CUTOFF_HOUR = Number(process.env.EVENING_CUTOFF_HOUR || 21);
 const LEADS_FILE = process.env.LEADS_FILE || path.join(__dirname, 'leads.jsonl');
 // Estado persistente: se houver volume montado em /data (Railway Volume),
