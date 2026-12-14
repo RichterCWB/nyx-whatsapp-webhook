@@ -888,6 +888,16 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia eduardo financeiro')) {
+    await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Eduardo\nTelefone: +55 45 99105-0832 (https://wa.me/5545991050832)\nMensagem: Bom dia - ainda não tivemos retorno de nenhuma das notificações');
+    await sendText(from, 'Eduardo encaminhado ao Financeiro.');
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia ana financeiro')) {
+    await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Ana Lu\nTelefone: +55 41 99994-3333 (https://wa.me/5541999943333)\nMensagem: Aguardamos com urgência um retorno. Obrigada.');
+    await sendText(from, 'Ana Lu encaminhada ao Financeiro.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia lucas financeiro')) {
     await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Lucas R\nTelefone: +55 41 97719-511 (https://wa.me/554197719511)\nMensagem: Olá bom dia. Vocês conseguem confirmar se foi pago o aluguel desse mês por favor');
     await sendText(from, 'Lucas encaminhado ao Financeiro.');
