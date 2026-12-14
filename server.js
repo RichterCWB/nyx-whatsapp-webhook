@@ -888,6 +888,11 @@ async function handleInbound({ from, name, text, type }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia lucas financeiro')) {
+    await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Lucas R\nTelefone: +55 41 97719-511 (https://wa.me/554197719511)\nMensagem: Olá bom dia. Vocês conseguem confirmar se foi pago o aluguel desse mês por favor');
+    await sendText(from, 'Lucas encaminhado ao Financeiro.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia erielton')) {
     await sendText(CONSULTORAS[0].wa, 'Lead novo (Imovelweb) — Erielton Santtos, (41) 99772-3226, erieltondsantos@gmail.com. CA00637 São Braz (R$ 4.250 aluguel / R$ 960.000 venda). Chegou hoje 11h41 e a qualificação foi interrompida por reinício do servidor antes da persistência. O texto do portal diz venda, mas o link é de aluguel — confirmar com ele. Pode chamar, por favor?');
     await sendText(from, 'Erielton enviado para a Franciele.');
