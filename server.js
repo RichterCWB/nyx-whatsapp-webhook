@@ -909,6 +909,11 @@ async function handleInbound({ from, name, text, type, media }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia heloisa financeiro')) {
+    await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Heloisa\nTelefone: +55 41 98423-7929 (https://wa.me/5541984237929)\nMensagem: Hoje é dia 14. Tenho que receber o aluguel que vence dia 10. Caso contrário o valor de 7.000 vai ser 9.000. Mas não é isso que quero. Preciso receber em dia para pagar minhas contas em dia. Não estou nada satisfeita com o que está acontecendo.');
+    await sendText(from, 'Heloisa encaminhada ao Financeiro.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia lucas barros adm')) {
     await sendText(SETORES.administrativo.wa, 'Recado do WhatsApp da empresa (administrativo):\nNome: Lucas Barros\nTelefone: +55 41 99316-917 (https://wa.me/554199316917)\nMensagem: Se sairmos em fevereiro qual o valor da multa?');
     await sendText(from, 'Lucas Barros encaminhado ao Administrativo.');
