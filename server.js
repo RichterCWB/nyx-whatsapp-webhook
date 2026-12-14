@@ -307,11 +307,20 @@ function triage(text) {
   if (captacao) return 'lead';
   const vistoria = /\bvistoria\b/.test(t)
     && /\b(duvida|agendar|quando|problema|laudo|saida|entrada|reclamacao|contestar|foto|relatorio)\b/.test(t);
-  const financeiro = /\b(boleto|segunda via|2a via|pagamento|pagar|atraso|atrasado|repasse|comprovante|financeiro|quando (vou|vai) receber|receber o aluguel|fatura|deposito|pix)\b/.test(t);
+  const financeiro = /\b(boleto|segunda via|2a via|pagamento|pagar|atraso|atrasado|repasse|comprovante|financeiro|quando (vou|vai) receber|receber o aluguel|fatura|deposito|pix|pago|pagou|notificacao|notificacoes)\b/.test(t);
   const administrativo = /\b(reparo|manutencao|vazamento|quebrou|conserto|renovacao|rescisao|administrativo|vistoria de saida|entrega de chaves)\b/.test(t);
-  const leadForte = /\b(quero alugar|quero comprar|tenho interesse|mais informacoes|quero visitar|vi (esse|este|o) (imovel|anuncio))\b/.test(t)
+  // Regra do Jean (2026-12-14): só é lead quem vem dos portais/site ou
+  // pergunta sobre locação/venda de imóvel. O resto é administrativo ou
+  // financeiro — nunca vai para as consultoras.
+  const portal = /\b(imovelweb|vivareal|viva real|zap imoveis|olx|chaves na mao|jb9\.com\.br|portal)\b/.test(t)
+    || /\[ig-bio\]/i.test(text || '');
+  const leadForte = portal
+    || /\b(quero alugar|quero comprar|tenho interesse|mais informacoes|quero visitar|vi (esse|este|o) (imovel|anuncio)|interesse (em|no|na|nesse|neste) (imovel|casa|apartamento))\b/.test(t)
     || /\b(CA|AP|PT|SO|TE)\d{5}\b/i.test(text || '') || /https?:\/\//.test(text || '');
-  const lead = leadForte || /\b(alugar|comprar|imovel|apartamento|casa|studio|sobrado|visita|anuncio|portal)\b/.test(t);
+  const lead = leadForte
+    || /\b(alugar|comprar) (um |uma |esse |este )?(imovel|apartamento|casa|studio|sobrado)\b/.test(t)
+    || /\b(imovel|apartamento|casa|sobrado) (para|pra) (alugar|vender|locacao|venda)\b/.test(t)
+    || /\b(valor|preco) (do|de) (aluguel|imovel)\b/.test(t);
   // assunto de setor ganha de menção genérica a imóvel ("aluguel da casa grande")
   if (vistoria && !leadForte) return 'vistoria';
   if (financeiro && !leadForte) return 'financeiro';
@@ -319,7 +328,8 @@ function triage(text) {
   if (lead) return 'lead';
   if (financeiro) return 'financeiro';
   if (administrativo) return 'administrativo';
-  return 'desconhecido';
+  // sem sinal de portal/site nem de locação/venda de imóvel: setor, não lead
+  return 'administrativo';
 }
 
 // FAQ do roteiro aprovado — responde e continua a qualificação.
@@ -959,8 +969,9 @@ async function handleInbound({ from, name, text, type }) {
   if (name) conv.name = name;
   conv.lastInboundAt = new Date().toISOString();
 
-  const kind = triage(text || '');
+  let kind = triage(text || '');
   const existing = findOpenLeadByPhone(from);
+  if (existing && (kind === 'administrativo' || kind === 'financeiro')) kind = 'lead'; // conversa já aberta com a Júlia não desvia para setor
 
   if (kind === 'optout') {
     conv.optOut = true; conv.stage = 'optout';
