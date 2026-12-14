@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-13-relay-portal-ignora+silencio-10min';
+const JULIA_VERSAO = '2026-12-14-cobranca-repasse-financeiro';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -301,8 +301,23 @@ function classifyABC(data) {
 }
 
 // ---------- triagem por regras ----------
+// Regra do Jean (2026-12-14): mensagem cobrando repasse/boleto ou
+// informando que não recebeu o aluguel vai SEMPRE para o Financeiro,
+// mesmo se a pessoa já tiver conversa/lead aberto com a Júlia.
+function isFinanceiroForte(text) {
+  const t = norm(text);
+  return /\brepasse\b/.test(t)
+    || /\b(cobranca|cobrando|cobrar)\b.{0,40}\b(repasse|aluguel|boleto)\b/.test(t)
+    || /\b(nao|ainda nao|nunca)\s+(recebi|recebeu|caiu|foi depositado|foi pago|pagaram|depositaram)\b.{0,40}\b(aluguel|repasse|boleto)?\b/.test(t)
+    || /\b(tenho que|preciso|quero|vou|vai)\s+receber\b.{0,30}\baluguel\b/.test(t)
+    || /\b(cade|onde esta|quando (vou|vai|recebo))\b.{0,30}\b(aluguel|repasse)\b/.test(t)
+    || /\baluguel\b.{0,30}\b(vencido|atrasado|nao pago|nao caiu|nao recebi)\b/.test(t)
+    || /\bboleto\b.{0,30}\b(vencido|atrasado|nao recebi|segunda via|2a via)\b/.test(t)
+    || /\b(segunda via|2a via) (do )?boleto\b/.test(t);
+}
 function triage(text) {
   const t = norm(text);
+  if (isFinanceiroForte(text)) return 'financeiro';
   if (/\b(parar|pare|sair|remover|nao quero mais|nao me chama|descadastrar)\b/.test(t)) return 'optout';
   if (/\b(falar com o jean|falar com jean|com o dono|proprietario da imobiliaria|recado (para|pro) (o )?jean|(envie|envia|manda|mande|passa|passe) (para|pro) (o )?jean)\b/.test(t)) return 'recado_jean';
   const captacao = /\[ig-bio\]\s*(avaliar|vender)\b/i.test(text || '')
@@ -312,7 +327,8 @@ function triage(text) {
   if (captacao) return 'lead';
   const vistoria = /\bvistoria\b/.test(t)
     && /\b(duvida|agendar|quando|problema|laudo|saida|entrada|reclamacao|contestar|foto|relatorio)\b/.test(t);
-  const financeiro = /\b(boleto|segunda via|2a via|pagamento|pagar|atraso|atrasado|repasse|comprovante|financeiro|quando (vou|vai) receber|receber o aluguel|fatura|deposito|pix|pago|pagou|notificacao|notificacoes)\b/.test(t);
+  const financeiro = !/\b(caucao|garantia|seguro.?fianca)\b/.test(t)
+    && /\b(boleto|segunda via|2a via|pagamento|pagar|atraso|atrasado|repasse|comprovante|financeiro|quando (vou|vai) receber|receber o aluguel|fatura|deposito|pix|pago|pagou|notificacao|notificacoes)\b/.test(t);
   const administrativo = /\b(reparo|manutencao|vazamento|quebrou|conserto|renovacao|rescisao|administrativo|vistoria de saida|entrega de chaves)\b/.test(t);
   // Regra do Jean (2026-12-14): só é lead quem vem dos portais/site ou
   // pergunta sobre locação/venda de imóvel. O resto é administrativo ou
@@ -325,7 +341,8 @@ function triage(text) {
   const lead = leadForte
     || /\b(alugar|comprar) (um |uma |esse |este )?(imovel|apartamento|casa|studio|sobrado)\b/.test(t)
     || /\b(imovel|apartamento|casa|sobrado) (para|pra) (alugar|vender|locacao|venda)\b/.test(t)
-    || /\b(valor|preco) (do|de) (aluguel|imovel)\b/.test(t);
+    || /\b(valor|preco) (do|de) (aluguel|imovel)\b/.test(t)
+    || /\b(caucao|seguro.?fianca)\b/.test(t);
   // assunto de setor ganha de menção genérica a imóvel ("aluguel da casa grande")
   if (vistoria && !leadForte) return 'vistoria';
   if (financeiro && !leadForte) return 'financeiro';
@@ -1002,7 +1019,9 @@ async function handleInbound({ from, name, text, type, media }) {
 
   let kind = triage(text || '');
   const existing = findOpenLeadByPhone(from);
-  if (existing && (kind === 'administrativo' || kind === 'financeiro')) kind = 'lead'; // conversa já aberta com a Júlia não desvia para setor
+  // conversa já aberta com a Júlia não desvia para setor — exceto cobrança
+  // de repasse/boleto ou aluguel não recebido, que vai sempre ao Financeiro
+  if (existing && (kind === 'administrativo' || kind === 'financeiro') && !isFinanceiroForte(text || '')) kind = 'lead';
 
   if (kind === 'optout') {
     conv.optOut = true; conv.stage = 'optout';
@@ -1029,8 +1048,11 @@ async function handleInbound({ from, name, text, type, media }) {
     const setor = SETORES[kind];
     state.sectorRoutings.push({ at: new Date().toISOString(), setor: kind, from, name: conv.name, text });
     saveStateSoon();
-    await sendText(from, `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Isso é com o nosso ${setor.nome}, já passei seu recado para eles com seu telefone. Se preferir chamar direto: https://wa.me/${setor.wa}`);
-    await sendText(setor.wa, `Recado do WhatsApp da empresa (${kind}):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
+    const forte = kind === 'financeiro' && isFinanceiroForte(text || '');
+    await sendText(from, forte
+      ? `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Entendi a urgência: já encaminhei sua mensagem ao nosso Financeiro com seu telefone para verificarem o repasse/boleto. Se preferir chamar direto: https://wa.me/${setor.wa}`
+      : `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Isso é com o nosso ${setor.nome}, já passei seu recado para eles com seu telefone. Se preferir chamar direto: https://wa.me/${setor.wa}`);
+    await sendText(setor.wa, `Recado do WhatsApp da empresa (${kind}${forte ? ' — cobrança repasse/boleto/aluguel não recebido' : ''}):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from} (https://wa.me/${from})\nMensagem: ${text}`);
     log('Triagem ->', kind, from);
     return;
   }
