@@ -93,6 +93,7 @@ function normalizeWa(wa) {
   const m = d.match(/^55(\d{2})9(\d{8})$/);
   return m ? `55${m[1]}${m[2]}` : d;
 }
+function displayWa(wa){const d=String(wa||'').replace(/\D/g,'');const m=d.match(/^55(\d{2})(\d{8})$/);return m?`55${m[1]}9${m[2]}`:d;}
 function sameWa(a, b) { return normalizeWa(a) === normalizeWa(b); }
 function consultoraByWa(wa) { return CONSULTORAS.find((c) => sameWa(c.wa, wa)) || null; }
 function setorByWa(wa) {
@@ -637,7 +638,7 @@ function leadSummary(lead) {
     d.tipoImovel ? `Tipo do imóvel: ${d.tipoImovel}` : null,
     d.valorPretendido ? `Valor pretendido: R$ ${d.valorPretendido.toLocaleString('pt-BR')}` : null,
     `Nome: ${lead.name || 'não informado'}`,
-    `WhatsApp: +${lead.phone} (https://wa.me/${lead.phone})`,
+    `WhatsApp: +${displayWa(lead.phone)} (https://wa.me/${displayWa(lead.phone)})`,
     d.email ? `E-mail: ${d.email}` : null,
     d.link ? `Link: ${d.link}` : null,
     d.valor ? `Valor anunciado/referência: R$ ${d.valor.toLocaleString('pt-BR')}` : null,
