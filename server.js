@@ -200,6 +200,11 @@ function sendTemplate(to, name, params = [], language = 'pt_BR') {
     { kind: 'template', detail: `${name}(${params.join(', ')})` },
   );
 }
+function sendMediaById(to, type, mediaId, caption) {
+  const payload = { messaging_product: 'whatsapp', recipient_type: 'individual', to, type, [type]: { id: mediaId, ...(caption && type !== 'audio' && type !== 'sticker' ? { caption } : {}) } };
+  return graphSend(payload, { kind: 'media_' + type, detail: mediaId });
+}
+
 function sendAudio(to, link) {
   return graphSend(
     { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'audio', audio: { link } },
@@ -888,11 +893,17 @@ async function handleConsultoraMessage(consultora, text) {
 }
 
 // ---------- entrada principal ----------
-async function handleInbound({ from, name, text, type }) {
+async function handleInbound({ from, name, text, type, media }) {
   if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
   if (isPortalRelay(from)) { log('Número relay de portal ignorado (não é o cliente):', from, type || ''); return; }
   if ((!text || !String(text).trim()) && !name && type && !['text','button','interactive'].includes(type)) {
     log('Mensagem sem texto/nome ignorada, sem criar lead vazio:', from, type); return;
+  }
+  // Mídia recebida (imagem/documento/áudio/vídeo): Jean pediu para encaminhar a ele.
+  if (media && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO)) {
+    await sendText(JEAN_COMERCIAL_NOVO, `Mídia recebida no WhatsApp da empresa:\nNome: ${name || 'não informado'}\nTelefone: ${displayWa(from)} (https://wa.me/${from})${text ? `\nLegenda: ${text}` : ''}`);
+    await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, text || undefined);
+    if (!text || !String(text).trim()) return;
   }
   const consultora = consultoraByWa(from);
   if (consultora) return handleConsultoraMessage(consultora, text || '');
@@ -1297,14 +1308,16 @@ const server = http.createServer((req, res) => {
                 state.processedMessageIds.push(m.id);
                 if (state.processedMessageIds.length > 2000) state.processedMessageIds = state.processedMessageIds.slice(-2000);
                 const contact = contacts.find((c) => c.wa_id === m.from) || {};
-                const text = m.text?.body || m.button?.text || m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || null;
+                const mediaObj = m[m.type] || null;
+                const text = m.text?.body || m.button?.text || m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || mediaObj?.caption || null;
+                const media = ['image','document','audio','video','sticker'].includes(m.type) && mediaObj?.id ? { type: m.type, id: mediaObj.id } : null;
                 const lead = {
                   received_at: new Date().toISOString(), message_id: m.id, from: m.from,
                   name: contact.profile?.name || null, type: m.type, text, timestamp: m.timestamp,
                 };
                 if (saveLead(lead)) log('Mensagem salva:', lead.from, lead.name, lead.text);
                 saveStateSoon();
-                await handleInbound({ from: m.from, name: lead.name, text, type: m.type });
+                await handleInbound({ from: m.from, name: lead.name, text, type: m.type, media });
               }
               if (value.statuses) log('Status:', JSON.stringify(value.statuses).slice(0, 300));
             }
