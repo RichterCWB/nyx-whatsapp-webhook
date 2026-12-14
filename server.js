@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-13-silencio-qualificacao-10min';
+const JULIA_VERSAO = '2026-12-13-relay-portal-ignora+silencio-10min';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -94,6 +94,12 @@ function normalizeWa(wa) {
   return m ? `55${m[1]}${m[2]}` : d;
 }
 function displayWa(wa){const d=String(wa||'').replace(/\D/g,'');const m=d.match(/^55(\d{2})(\d{8})$/);return m?`55${m[1]}9${m[2]}`:d;}
+// Números relay/máscara do Grupo OLX (Zap/VivaReal/OLX): quem manda é o portal,
+// não o cliente (ex.: 551147505953/952, cliques da akemi_tassy em 13/12 21h11/21h12).
+// O telefone real do cliente vem pelo e-mail do portal (/lead-email). Nunca
+// criar lead nem encaminhar a partir desses números (Jean, 13/12 noite).
+function isPortalRelay(wa){return /^5511475059\d\d$/.test(String(wa||'').replace(/\D/g,''));}
+function hasLeadData(lead){return !!(lead.name || Object.values(lead.data||{}).some(v=>v!==null&&v!==undefined&&v!=='') || (lead.history||[]).some(h=>h.texto&&String(h.texto).trim()));}
 function sameWa(a, b) { return normalizeWa(a) === normalizeWa(b); }
 function consultoraByWa(wa) { return CONSULTORAS.find((c) => sameWa(c.wa, wa)) || null; }
 function setorByWa(wa) {
@@ -874,6 +880,10 @@ async function handleConsultoraMessage(consultora, text) {
 // ---------- entrada principal ----------
 async function handleInbound({ from, name, text, type }) {
   if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
+  if (isPortalRelay(from)) { log('Número relay de portal ignorado (não é o cliente):', from, type || ''); return; }
+  if ((!text || !String(text).trim()) && !name && type && !['text','button','interactive'].includes(type)) {
+    log('Mensagem sem texto/nome ignorada, sem criar lead vazio:', from, type); return;
+  }
   const consultora = consultoraByWa(from);
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
@@ -1122,7 +1132,7 @@ async function tick(now = new Date()) {
     }
     // Silêncio na qualificação: demorou a responder -> encaminha com o que
     // já foi coletado para não ficar sem diálogo (Jean, 2026-12-13).
-    if (lead.status === 'em_qualificacao' && lead.lastInboundAt
+    if (lead.status === 'em_qualificacao' && lead.lastInboundAt && hasLeadData(lead)
         && (now - new Date(lead.lastInboundAt)) >= QUALIF_STALL_MIN * 60000) {
       const conv = state.conversations[normalizeWa(lead.phone)];
       lead.encaminhadoPorSilencio = { em: now.toISOString(), aposMin: QUALIF_STALL_MIN, fase: conv?.stage || null };
@@ -1341,4 +1351,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, applyAiData, juliaSystemPrompt, _state: () => state };
+module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, applyAiData, juliaSystemPrompt, isPortalRelay, hasLeadData, displayWa, _state: () => state };
