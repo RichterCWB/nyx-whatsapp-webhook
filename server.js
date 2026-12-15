@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-15-telefone-9-e-ddi';
+const JULIA_VERSAO = '2026-12-15-planilha-checkin';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -129,7 +129,7 @@ function emptyState() {
   return {
     version: 2, conversations: {}, leads: {}, processedMessageIds: [],
     roleta: { nextIndex: 0, lastAssigned: null },
-    checkins: {}, checkinSent: {}, checkinReminded: {},
+    checkins: {}, checkinSent: {}, checkinReminded: {}, checkinPendentePlanilha: {}, planilhasCheckin: {},
     outbox: [], recados: [], sectorRoutings: [],
     geminiUsage: { total: { calls: 0, promptTokens: 0, outputTokens: 0 }, byDay: {} },
   };
@@ -617,6 +617,29 @@ async function responderPosEncaminhamento(lead, conv, from, text) {
 }
 
 // ---------- roleta / check-in ----------
+// Regra Jean 15/12, valendo a partir de 16/12/2026: no check-in a consultora
+// precisa encaminhar a planilha atualizada para começar a receber leads;
+// recebida, a Júlia encaminha ao Jean (Comercial Novo) e libera a roleta.
+const REGRA_PLANILHA_DESDE = '2026-12-16';
+function regraPlanilhaAtiva(day) { return day >= REGRA_PLANILHA_DESDE; }
+function planilhaRecebidaHoje(consultoraId, day) { return !!((state.planilhasCheckin || {})[day] || {})[consultoraId]; }
+async function completarCheckin(consultora) {
+  const day = spParts().date;
+  state.checkins[day] = state.checkins[day] || {};
+  const jaEstava = !!state.checkins[day][consultora.id];
+  state.checkins[day][consultora.id] = state.checkins[day][consultora.id] || new Date().toISOString();
+  if (state.checkinPendentePlanilha[day]) delete state.checkinPendentePlanilha[day][consultora.id];
+  saveStateSoon();
+  if (!jaEstava) {
+    for (const lead of Object.values(state.leads)) {
+      if (lead.status === 'aguardando_consultora_online') {
+        const conv = state.conversations[normalizeWa(lead.phone)];
+        await forwardLead(lead, conv, { motivo: 'check-in' });
+      }
+    }
+  }
+  return jaEstava;
+}
 function checkedInToday(now = new Date()) {
   const day = spParts(now).date;
   const today = state.checkins[day] || {};
@@ -694,7 +717,7 @@ function leadSummary(lead) {
 
 async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'roleta' } = {}) {
   lead.abc = classifyABC(lead.data);
-  const consultora = consultoraForcada || pickConsultora();
+  const consultora = consultoraForcada || CONSULTORAS.find((c) => c.id === lead.consultora) || pickConsultora();
   if (!consultora) {
     lead.status = 'aguardando_consultora_online';
     saveStateSoon();
@@ -849,22 +872,34 @@ async function handleSetorMessage(kind, from, text){
 }
 
 // ---------- mensagens de consultoras (check-in / OK do lead) ----------
-async function handleConsultoraMessage(consultora, text) {
+async function handleConsultoraMessage(consultora, text, media = null) {
   const t = norm(text);
   const day = spParts().date;
-  if (/estou on-?line|oi,? estou|check.?in/.test(t)) {
-    state.checkins[day] = state.checkins[day] || {};
-    state.checkins[day][consultora.id] = new Date().toISOString();
+  const pendentePlanilha = !!((state.checkinPendentePlanilha || {})[day] || {})[consultora.id];
+  const ehPlanilha = !!media || /planilha|docs\.google\.com\/spreadsheets|drive\.google\.com/.test(t);
+  if (regraPlanilhaAtiva(day) && ehPlanilha && (pendentePlanilha || !((state.checkins[day] || {})[consultora.id]))) {
+    state.planilhasCheckin[day] = state.planilhasCheckin[day] || {};
+    state.planilhasCheckin[day][consultora.id] = new Date().toISOString();
     saveStateSoon();
+    // Mídia já foi encaminhada ao Jean em handleInbound; aqui vai o aviso/link.
+    await sendText(JEAN_COMERCIAL_NOVO, `Planilha atualizada da ${consultora.nome} recebida no check-in às ${horaSP()} e encaminhada para você.${!media && text ? `\n${text}` : ''}\nCheck-in dela liberado para a roleta de leads.`);
+    await completarCheckin(consultora);
+    await sendText(consultora.wa, `Recebido, ${consultora.nome}! Planilha encaminhada ao Jean e check-in liberado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
+    log('Check-in com planilha:', consultora.nome);
+    return;
+  }
+  if (/estou on-?line|oi,? estou|check.?in/.test(t)) {
+    if (regraPlanilhaAtiva(day) && !planilhaRecebidaHoje(consultora.id, day)) {
+      state.checkinPendentePlanilha[day] = state.checkinPendentePlanilha[day] || {};
+      state.checkinPendentePlanilha[day][consultora.id] = new Date().toISOString();
+      saveStateSoon();
+      await sendText(consultora.wa, `Bom dia, ${consultora.nome}! Nova regra a partir de hoje: para concluir o check-in e começar a receber leads, encaminha aqui a sua planilha atualizada (arquivo, print ou link). Assim que eu receber, encaminho ao Jean e te libero na roleta.`);
+      log('Check-in aguardando planilha:', consultora.nome);
+      return;
+    }
+    await completarCheckin(consultora);
     await sendText(consultora.wa, `Bom dia, ${consultora.nome}! Check-in registrado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
     log('Check-in:', consultora.nome);
-    // leads que estavam aguardando consultora online entram na roleta agora
-    for (const lead of Object.values(state.leads)) {
-      if (lead.status === 'aguardando_consultora_online') {
-        const conv = state.conversations[normalizeWa(lead.phone)];
-        await forwardLead(lead, conv, { motivo: 'check-in' });
-      }
-    }
     return;
   }
   if (/recebido|vou chamar|^ok\b/.test(t)) {
@@ -922,10 +957,10 @@ async function handleInbound({ from, name, text, type, media }) {
   if (media && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO)) {
     await sendText(JEAN_COMERCIAL_NOVO, `Mídia recebida no WhatsApp da empresa:\nNome: ${name || 'não informado'}\nTelefone: ${displayWa(from)} (https://wa.me/${from})${text ? `\nLegenda: ${text}` : ''}`);
     await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, text || undefined);
-    if (!text || !String(text).trim()) return;
+    if ((!text || !String(text).trim()) && !consultoraByWa(from)) return;
   }
   const consultora = consultoraByWa(from);
-  if (consultora) return handleConsultoraMessage(consultora, text || '');
+  if (consultora) return handleConsultoraMessage(consultora, text || '', media || null);
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia thania isabele')) {
@@ -976,6 +1011,11 @@ async function handleInbound({ from, name, text, type, media }) {
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia erielton')) {
     await sendText(CONSULTORAS[0].wa, 'Lead novo (Imovelweb) — Erielton Santtos, (41) 99772-3226, erieltondsantos@gmail.com. CA00637 São Braz (R$ 4.250 aluguel / R$ 960.000 venda). Chegou hoje 11h41 e a qualificação foi interrompida por reinício do servidor antes da persistência. O texto do portal diz venda, mas o link é de aluguel — confirmar com ele. Pode chamar, por favor?');
     await sendText(from, 'Erielton enviado para a Franciele.');
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('explica regra planilha')) {
+    for (const c of CONSULTORAS) await sendText(c.wa, `Oi, ${c.nome}! Aqui é a Júlia. Nova regra a partir de amanhã (16/12): no check-in das 9h, para concluir e começar a receber leads, você precisa me encaminhar aqui a sua planilha atualizada (arquivo, print ou link). Assim que eu receber, encaminho ao Jean e te libero na roleta do dia. Sem a planilha, o check-in fica pendente e os leads vão para quem já liberou. Obrigada!`);
+    await sendText(from, 'Regra da planilha explicada para Franciele e Isabele.');
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('pede checkin')) {
@@ -1279,7 +1319,7 @@ function statusSummary() {
     julia_versao: JULIA_VERSAO,
     gemini_uso: geminiUsageSummary(),
     templates: TEMPLATES,
-    consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id] })),
+    consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id], planilha_checkin_hoje: planilhaRecebidaHoje(c.id, day), checkin_aguardando_planilha: !!((state.checkinPendentePlanilha || {})[day] || {})[c.id] })),
     roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
     leads_total: leads.length,
     leads_detalhe: leads.map(l=>{
@@ -1385,13 +1425,16 @@ const server = http.createServer((req, res) => {
         if(existing){
           // Reparo: lead ingerido sem DDI (telefone inválido p/ Meta) — corrige
           // o número, recria a conversa e reenvia o primeiro contato uma vez.
-          if(!String(existing.phone).startsWith('55') && existing.status!=='encaminhado'){
+          if(!String(existing.phone).startsWith('55')){
             delete state.conversations[normalizeWa(existing.phone)];
             existing.phone=phone;
+            existing.status='em_qualificacao'; existing.encaminhadoPorSilencio=null;
             state.conversations[phone]={name:b.nome||existing.name||null,leadId:existing.id,stage:'novo',lastAt:new Date().toISOString()};
             saveStateSoon();
             const nomeRep=(b.nome||existing.name||'tudo bem').split(' ')[0];
             await sendTemplate(phone,TEMPLATES.primeiro_contato_email,[nomeRep,b.link||b.imovel||'imóvel de interesse']);
+            const consRep=CONSULTORAS.find(c=>c.id===existing.consultora);
+            if(consRep) await sendText(consRep.wa,`Correção de telefone do lead ${existing.name||nomeRep}: o número certo é https://wa.me/${displayWa(phone)} — ignore o link anterior sem DDI. A Júlia chamou o cliente de novo para qualificar e te reenvia com os dados.`);
             res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,reparado:true,lead:existing.id}));return;
           }
           res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,lead:existing.id}));return;
