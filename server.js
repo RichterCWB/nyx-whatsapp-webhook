@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-15-planilha-checkin';
+const JULIA_VERSAO = '2026-12-15-planilha-excel-checkin';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -622,7 +622,18 @@ async function responderPosEncaminhamento(lead, conv, from, text) {
 // recebida, a Júlia encaminha ao Jean (Comercial Novo) e libera a roleta.
 const REGRA_PLANILHA_DESDE = '2026-12-16';
 function regraPlanilhaAtiva(day) { return day >= REGRA_PLANILHA_DESDE; }
-function planilhaRecebidaHoje(consultoraId, day) { return !!((state.planilhasCheckin || {})[day] || {})[consultoraId]; }
+function planilhaRecebidaHoje(consultoraId, day) {
+  // Vale a enviada no dia ou no dia anterior (Jean, 15/12).
+  const ontem = new Date(`${day}T12:00:00-03:00`); ontem.setDate(ontem.getDate() - 1);
+  const ontemStr = spParts(ontem).date;
+  return !!(((state.planilhasCheckin || {})[day] || {})[consultoraId] || ((state.planilhasCheckin || {})[ontemStr] || {})[consultoraId]);
+}
+function ehArquivoExcel(media) {
+  if (!media || media.type !== 'document') return false;
+  const nome = String(media.filename || '').toLowerCase();
+  const mime = String(media.mime || '').toLowerCase();
+  return /\.(xlsx|xls|xlsm|csv)$/.test(nome) || /spreadsheet|ms-excel|csv/.test(mime);
+}
 async function completarCheckin(consultora) {
   const day = spParts().date;
   state.checkins[day] = state.checkins[day] || {};
@@ -876,16 +887,24 @@ async function handleConsultoraMessage(consultora, text, media = null) {
   const t = norm(text);
   const day = spParts().date;
   const pendentePlanilha = !!((state.checkinPendentePlanilha || {})[day] || {})[consultora.id];
-  const ehPlanilha = !!media || /planilha|docs\.google\.com\/spreadsheets|drive\.google\.com/.test(t);
-  if (regraPlanilhaAtiva(day) && ehPlanilha && (pendentePlanilha || !((state.checkins[day] || {})[consultora.id]))) {
+  // Só arquivo Excel conta (Jean, 15/12); pode enviar no dia anterior.
+  if (ehArquivoExcel(media)) {
     state.planilhasCheckin[day] = state.planilhasCheckin[day] || {};
     state.planilhasCheckin[day][consultora.id] = new Date().toISOString();
     saveStateSoon();
-    // Mídia já foi encaminhada ao Jean em handleInbound; aqui vai o aviso/link.
-    await sendText(JEAN_COMERCIAL_NOVO, `Planilha atualizada da ${consultora.nome} recebida no check-in às ${horaSP()} e encaminhada para você.${!media && text ? `\n${text}` : ''}\nCheck-in dela liberado para a roleta de leads.`);
-    await completarCheckin(consultora);
-    await sendText(consultora.wa, `Recebido, ${consultora.nome}! Planilha encaminhada ao Jean e check-in liberado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
-    log('Check-in com planilha:', consultora.nome);
+    await sendText(JEAN_COMERCIAL_NOVO, `Planilha Excel atualizada da ${consultora.nome} recebida às ${horaSP()} (${media.filename || 'arquivo Excel'}). Encaminhando o arquivo para você.`);
+    await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, `Planilha atualizada — ${consultora.nome}`);
+    if (regraPlanilhaAtiva(day) && (pendentePlanilha || !((state.checkins[day] || {})[consultora.id]))) {
+      await completarCheckin(consultora);
+      await sendText(consultora.wa, `Recebido, ${consultora.nome}! Arquivo Excel reconhecido, encaminhado ao Jean e check-in liberado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
+    } else {
+      await sendText(consultora.wa, `Recebido, ${consultora.nome}! Arquivo Excel reconhecido e encaminhado ao Jean. Vale para o seu check-in de amanhã.`);
+    }
+    log('Planilha Excel recebida:', consultora.nome, media.filename || media.mime || '');
+    return;
+  }
+  if (pendentePlanilha && (media || /planilha|docs\.google|drive\.google/.test(t))) {
+    await sendText(consultora.wa, `${consultora.nome}, precisa ser o arquivo Excel da planilha atualizada (.xlsx), não print nem link. Encaminha o arquivo aqui que eu repasso ao Jean e libero seu check-in.`);
     return;
   }
   if (/estou on-?line|oi,? estou|check.?in/.test(t)) {
@@ -893,7 +912,7 @@ async function handleConsultoraMessage(consultora, text, media = null) {
       state.checkinPendentePlanilha[day] = state.checkinPendentePlanilha[day] || {};
       state.checkinPendentePlanilha[day][consultora.id] = new Date().toISOString();
       saveStateSoon();
-      await sendText(consultora.wa, `Bom dia, ${consultora.nome}! Nova regra a partir de hoje: para concluir o check-in e começar a receber leads, encaminha aqui a sua planilha atualizada (arquivo, print ou link). Assim que eu receber, encaminho ao Jean e te libero na roleta.`);
+      await sendText(consultora.wa, `Bom dia, ${consultora.nome}! Nova regra a partir de hoje: para concluir o check-in e começar a receber leads, encaminha aqui o arquivo Excel da sua planilha atualizada (.xlsx). Pode mandar também no dia anterior. Assim que eu receber, repasso o arquivo ao Jean e te libero na roleta.`);
       log('Check-in aguardando planilha:', consultora.nome);
       return;
     }
@@ -954,7 +973,7 @@ async function handleInbound({ from, name, text, type, media }) {
     log('Mensagem sem texto/nome ignorada, sem criar lead vazio:', from, type); return;
   }
   // Mídia recebida (imagem/documento/áudio/vídeo): Jean pediu para encaminhar a ele.
-  if (media && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO)) {
+  if (media && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO) && !(consultoraByWa(from) && ehArquivoExcel(media))) {
     await sendText(JEAN_COMERCIAL_NOVO, `Mídia recebida no WhatsApp da empresa:\nNome: ${name || 'não informado'}\nTelefone: ${displayWa(from)} (https://wa.me/${from})${text ? `\nLegenda: ${text}` : ''}`);
     await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, text || undefined);
     if ((!text || !String(text).trim()) && !consultoraByWa(from)) return;
@@ -1014,7 +1033,7 @@ async function handleInbound({ from, name, text, type, media }) {
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('explica regra planilha')) {
-    for (const c of CONSULTORAS) await sendText(c.wa, `Oi, ${c.nome}! Aqui é a Júlia. Nova regra a partir de amanhã (16/12): no check-in das 9h, para concluir e começar a receber leads, você precisa me encaminhar aqui a sua planilha atualizada (arquivo, print ou link). Assim que eu receber, encaminho ao Jean e te libero na roleta do dia. Sem a planilha, o check-in fica pendente e os leads vão para quem já liberou. Obrigada!`);
+    for (const c of CONSULTORAS) await sendText(c.wa, `Oi, ${c.nome}! Aqui é a Júlia. Nova regra a partir de amanhã (16/12): no check-in das 9h, para concluir e começar a receber leads, você precisa me encaminhar aqui o arquivo Excel da sua planilha atualizada (.xlsx) — não vale print nem link. Pode mandar também no dia anterior. Assim que eu receber, repasso o arquivo ao Jean e te libero na roleta do dia. Sem a planilha, o check-in fica pendente e os leads vão para quem já liberou. Obrigada!`);
     await sendText(from, 'Regra da planilha explicada para Franciele e Isabele.');
     return;
   }
@@ -1389,7 +1408,7 @@ const server = http.createServer((req, res) => {
                 const contact = contacts.find((c) => c.wa_id === m.from) || {};
                 const mediaObj = m[m.type] || null;
                 const text = m.text?.body || m.button?.text || m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || mediaObj?.caption || null;
-                const media = ['image','document','audio','video','sticker'].includes(m.type) && mediaObj?.id ? { type: m.type, id: mediaObj.id } : null;
+                const media = ['image','document','audio','video','sticker'].includes(m.type) && mediaObj?.id ? { type: m.type, id: mediaObj.id, filename: mediaObj.filename || null, mime: mediaObj.mime_type || null } : null;
                 const lead = {
                   received_at: new Date().toISOString(), message_id: m.id, from: m.from,
                   name: contact.profile?.name || null, type: m.type, text, timestamp: m.timestamp,
