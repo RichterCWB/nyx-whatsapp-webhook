@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-14-cobranca-repasse-financeiro';
+const JULIA_VERSAO = '2026-12-15-telefone-9-e-ddi';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -88,8 +88,10 @@ function log(...a) { console.log(new Date().toISOString(), ...a); }
 
 // ---------- utilidades ----------
 function normalizeWa(wa) {
-  // 55 + DDD + número; remove o 9 inicial de celular para comparar formatos
-  const d = String(wa || '').replace(/\D/g, '');
+  // Sempre cruzar com/sem o 9 e com/sem DDI 55 (Jean, 15/12): e-mail de portal
+  // pode vir só DDD+número. Forma canônica: 55+DDD+8 dígitos (sem o 9).
+  let d = String(wa || '').replace(/\D/g, '');
+  if (/^\d{10,11}$/.test(d)) d = `55${d}`;
   const m = d.match(/^55(\d{2})9(\d{8})$/);
   return m ? `55${m[1]}${m[2]}` : d;
 }
@@ -1379,8 +1381,21 @@ const server = http.createServer((req, res) => {
         const b=JSON.parse(Buffer.concat(chunks).toString()||'{}');
         const phone=normalizeWa(String(b.telefone||''));
         if(!phone){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,erro:'telefone'}));return;}
-        const existing=Object.values(state.leads).find(l=>sameWa(l.phone,phone)||(b.email&&l.data.email===b.email));
-        if(existing){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,lead:existing.id}));return;}
+        const existing=Object.values(state.leads).find(l=>sameWa(l.phone,phone)||(b.email&&String(l.data.email||'').toLowerCase()===String(b.email).toLowerCase()));
+        if(existing){
+          // Reparo: lead ingerido sem DDI (telefone inválido p/ Meta) — corrige
+          // o número, recria a conversa e reenvia o primeiro contato uma vez.
+          if(!String(existing.phone).startsWith('55') && existing.status!=='encaminhado'){
+            delete state.conversations[normalizeWa(existing.phone)];
+            existing.phone=phone;
+            state.conversations[phone]={name:b.nome||existing.name||null,leadId:existing.id,stage:'novo',lastAt:new Date().toISOString()};
+            saveStateSoon();
+            const nomeRep=(b.nome||existing.name||'tudo bem').split(' ')[0];
+            await sendTemplate(phone,TEMPLATES.primeiro_contato_email,[nomeRep,b.link||b.imovel||'imóvel de interesse']);
+            res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,reparado:true,lead:existing.id}));return;
+          }
+          res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,lead:existing.id}));return;
+        }
         const lead=newLead(phone,b.nome||null,{imovel:b.imovel||null,valor:b.valor||null,email:b.email||null,tipo:b.tipo||'locacao'},b.origem||'email');
         state.conversations[phone]={name:b.nome||null,leadId:lead.id,stage:'novo',lastAt:new Date().toISOString()};
         saveStateSoon();
