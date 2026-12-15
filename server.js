@@ -456,6 +456,7 @@ REGRAS INEGOCIÁVEIS:
 - Uma pergunta de dúvida (caução, custo para entrar, pet, prazo de entrada, documento) NÃO é motivo para encaminhar sozinha: responda a dúvida e continue coletando o que falta, com naturalidade.
 - Se o cliente pedir humano/atendente, responda acolhendo e marque encaminhar=true.
 - Quando tiver coletado o essencial do objetivo (ou o cliente pedir para visitar/falar com a consultora), marque encaminhar=true e faça uma despedida curta dizendo que a consultora já vai chamar com tudo que conversaram — sem citar nome de consultora (o sistema escolhe).
+- DIÁLOGO PRIMEIRO (Jean): a conversa é para extrair as informações conversando, nunca forçando respostas nem despejando questionário. Reconheça o que a pessoa disse, responda a dúvida dela e só então puxe, com naturalidade, o próximo dado que falta. Não encaminhe sem ter coletado pelo menos parte do essencial (prazo, teto ou garantia) se o cliente ainda está conversando e respondendo — segure o encaminhamento e continue o diálogo.
 - Se faltar só um dado e o cliente estiver enrolando ou pedindo para avançar, encaminhe mesmo assim: nunca bloqueie o encaminhamento por falta de informação.
 
 Responda SOMENTE com JSON no formato: {"reply":"sua mensagem ao cliente","dados":{...},"encaminhar":false}
@@ -527,6 +528,36 @@ function geminiUsageSummary() {
     acumulado_desde_ultimo_restart: geminiCost(usage.total),
     nota: 'Estimativa pelos tokens reais da API; saldo oficial é o pré-pago no AI Studio. Contador zera em redeploy do Railway.',
   };
+}
+
+// Transcreve áudio do cliente (Gemini) para a Júlia responder o conteúdo,
+// mantendo o diálogo em vez de ignorar o áudio (Jean, 2026-12-15).
+async function transcribeAudio(mediaId) {
+  if (!GEMINI_API_KEY || !WHATSAPP_TOKEN || DRY_RUN) return null;
+  try {
+    const metaRes = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${mediaId}`, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } });
+    if (!metaRes.ok) return null;
+    const meta = await metaRes.json();
+    if (!meta.url) return null;
+    const binRes = await fetch(meta.url, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } });
+    if (!binRes.ok) return null;
+    const buf = Buffer.from(await binRes.arrayBuffer());
+    if (!buf.length || buf.length > 15 * 1024 * 1024) return null;
+    const mime = (meta.mime_type || 'audio/ogg').split(';')[0];
+    const res = await fetch(`${GEMINI_API_BASE}/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [
+        { text: 'Transcreva este áudio em português brasileiro, fielmente, só a transcrição, sem comentários.' },
+        { inline_data: { mime_type: mime, data: buf.toString('base64') } },
+      ] }] }),
+    });
+    if (!res.ok) { log('Transcrição Gemini HTTP', res.status); return null; }
+    const data = await res.json();
+    recordGeminiUsage(data?.usageMetadata);
+    const txt = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('').trim();
+    return txt || null;
+  } catch (e) { log('Erro transcrição áudio:', e.message); return null; }
 }
 
 async function geminiQualify(conv, lead, text, mode = 'qualificacao') {
@@ -976,7 +1007,14 @@ async function handleInbound({ from, name, text, type, media }) {
   if (media && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO) && !(consultoraByWa(from) && ehArquivoExcel(media))) {
     await sendText(JEAN_COMERCIAL_NOVO, `Mídia recebida no WhatsApp da empresa:\nNome: ${name || 'não informado'}\nTelefone: ${displayWa(from)} (https://wa.me/${from})${text ? `\nLegenda: ${text}` : ''}`);
     await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, text || undefined);
-    if ((!text || !String(text).trim()) && !consultoraByWa(from)) return;
+    if (media.type === 'audio' && (!text || !String(text).trim()) && !consultoraByWa(from)) {
+      const transcricao = await transcribeAudio(media.id);
+      if (transcricao) { text = transcricao; log('Áudio transcrito de', from, ':', transcricao.slice(0, 120)); }
+      else {
+        await sendText(from, 'Recebi seu áudio, obrigada! Me conta por aqui também o que você procura, que já te ajudo. 😊');
+        return;
+      }
+    } else if ((!text || !String(text).trim()) && !consultoraByWa(from)) return;
   }
   const consultora = consultoraByWa(from);
   if (consultora) return handleConsultoraMessage(consultora, text || '', media || null);
