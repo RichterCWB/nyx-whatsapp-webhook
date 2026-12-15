@@ -926,6 +926,11 @@ async function handleInbound({ from, name, text, type, media }) {
   if (consultora) return handleConsultoraMessage(consultora, text || '');
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia thania isabele')) {
+    await sendText('554187481107', 'Novo lead (encaminhado pelo Jean):\nNome: Thania Gouveia Campos\nTelefone: +55 41 99570-3557 (https://wa.me/5541995703557)\nE-mail: thania.gouveia.psico@gmail.com\nImóvel: CA00636 Atuba, locação R$ 4.580,00\nMensagem dela: Qual imóvel? Me envia o link dele, por favor.');
+    await sendText(from, 'Thania encaminhada para a Isabele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia adriano financeiro')) {
     await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Adriano\nTelefone: +55 41 99675-9631 (https://wa.me/5541996759631)\nMensagem: Boa tarde pessoal? Preciso de mais uma informação. Infelizmente aquele contato do financeiro nunca responde, já tentei algumas vezes e a comunicação não existe. Preciso saber qual a data que os inquilinos efetuam o pagamento e o prazo para repasse pela imobiliária.');
     await sendText(from, 'Adriano encaminhado ao Financeiro.');
