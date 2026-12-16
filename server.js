@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-15-planilha-excel-checkin';
+const JULIA_VERSAO = '2026-12-16-planilha-entrega-jean';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -129,7 +129,7 @@ function emptyState() {
   return {
     version: 2, conversations: {}, leads: {}, processedMessageIds: [],
     roleta: { nextIndex: 0, lastAssigned: null },
-    checkins: {}, checkinSent: {}, checkinReminded: {}, checkinPendentePlanilha: {}, planilhasCheckin: {},
+    checkins: {}, checkinSent: {}, checkinReminded: {}, checkinPendentePlanilha: {}, planilhasCheckin: {}, planilhasParaJean: [],
     outbox: [], recados: [], sectorRoutings: [],
     geminiUsage: { total: { calls: 0, promptTokens: 0, outputTokens: 0 }, byDay: {} },
   };
@@ -175,6 +175,7 @@ async function graphSend(payload, meta) {
     });
     const data = await res.json().catch(() => ({}));
     record.status = res.ok ? 'sent' : `error_${res.status}`;
+    if (!res.ok && data?.error) record.error = { code: data.error.code || null, message: String(data.error.message || '').slice(0, 200) };
     if (!res.ok) log('Erro Meta ao enviar', meta.kind, res.status, JSON.stringify(data?.error || {}).slice(0, 300));
     state.outbox.push(record); trimOutbox(); saveStateSoon();
     return { ok: res.ok, data };
@@ -666,6 +667,52 @@ function ehArquivoExcel(media) {
   const mime = String(media.mime || '').toLowerCase();
   return /\.(xlsx|xls|xlsm|csv)$/.test(nome) || /spreadsheet|ms-excel|csv/.test(mime);
 }
+// Entrega das planilhas ao Jean (Comercial Novo): a janela de 24h desse
+// número costuma estar fechada, então texto/mídia livres são recusados pela
+// Meta (erro 131047) e a falha ficava silenciosa (15-16/12: Jean não recebeu
+// os Excel da Franciele e da Isabele). Agora o arquivo fica guardado no
+// estado persistente como pendente e é reenviado quando o Jean mandar
+// qualquer mensagem do Comercial Novo (abre a janela). Nenhum template
+// aprovado serve para esse aviso (check-in/novo lead/repescagem têm outro
+// texto e destinatário), então sem template: pendente + log + /status.
+function registrarPlanilhaParaJean(consultora, media) {
+  state.planilhasParaJean = state.planilhasParaJean || [];
+  const registro = {
+    consultoraId: consultora.id, consultoraNome: consultora.nome,
+    mediaId: media.id, mediaType: media.type || 'document',
+    filename: media.filename || 'arquivo Excel',
+    recebidaEm: new Date().toISOString(), entregueEm: null,
+    tentativas: 0, ultimoErro: null,
+  };
+  state.planilhasParaJean.push(registro);
+  if (state.planilhasParaJean.length > 50) state.planilhasParaJean = state.planilhasParaJean.slice(-50);
+  saveStateSoon();
+  return registro;
+}
+let entregandoPlanilhasJean = false;
+async function tentarEntregarPlanilhasJean(motivo) {
+  if (entregandoPlanilhasJean) return 0;
+  const pendentes = (state.planilhasParaJean || []).filter((r) => !r.entregueEm);
+  if (!pendentes.length) return 0;
+  entregandoPlanilhasJean = true;
+  let entregues = 0;
+  try {
+    for (const r of pendentes) {
+      r.tentativas += 1;
+      await sendText(JEAN_COMERCIAL_NOVO, `Planilha Excel atualizada da ${r.consultoraNome} recebida às ${horaSP(new Date(r.recebidaEm))} (${r.filename}). Encaminhando o arquivo para você.`);
+      const envio = await sendMediaById(JEAN_COMERCIAL_NOVO, r.mediaType, r.mediaId, `Planilha atualizada — ${r.consultoraNome}`);
+      if (envio?.ok) {
+        r.entregueEm = new Date().toISOString(); r.ultimoErro = null; entregues += 1;
+        log('Planilha entregue ao Jean:', r.consultoraNome, r.filename, `(${motivo})`);
+      } else {
+        r.ultimoErro = envio?.data?.error ? `${envio.data.error.code || ''} ${envio.data.error.message || ''}`.trim().slice(0, 200) : (envio?.reason || 'falha no envio');
+        log('Planilha pendente p/ Jean (janela 24h?):', r.consultoraNome, r.filename, '-', r.ultimoErro);
+      }
+      saveStateSoon();
+    }
+  } finally { entregandoPlanilhasJean = false; }
+  return entregues;
+}
 async function completarCheckin(consultora) {
   const day = spParts().date;
   state.checkins[day] = state.checkins[day] || {};
@@ -924,14 +971,14 @@ async function handleConsultoraMessage(consultora, text, media = null) {
     state.planilhasCheckin[day] = state.planilhasCheckin[day] || {};
     state.planilhasCheckin[day][consultora.id] = new Date().toISOString();
     saveStateSoon();
-    await sendText(JEAN_COMERCIAL_NOVO, `Planilha Excel atualizada da ${consultora.nome} recebida às ${horaSP()} (${media.filename || 'arquivo Excel'}). Encaminhando o arquivo para você.`);
-    const envioPlanilha = await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, `Planilha atualizada — ${consultora.nome}`);
-    if (!envioPlanilha?.ok) await sendText(JEAN_COMERCIAL_NOVO, `⚠️ A planilha da ${consultora.nome} chegou, mas o arquivo não foi entregue aqui. Me avisa que reenvio.`);
+    const registroPlanilha = registrarPlanilhaParaJean(consultora, media);
+    await tentarEntregarPlanilhasJean('recebimento');
+    const entregueAoJean = !!registroPlanilha.entregueEm;
     if (regraPlanilhaAtiva(day) && (pendentePlanilha || !((state.checkins[day] || {})[consultora.id]))) {
       await completarCheckin(consultora);
-      await sendText(consultora.wa, `Recebido, ${consultora.nome}! Arquivo Excel reconhecido, encaminhado ao Jean e check-in liberado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
+      await sendText(consultora.wa, `Recebido, ${consultora.nome}! Arquivo Excel reconhecido${entregueAoJean ? ' e encaminhado ao Jean' : ' (repasso ao Jean assim que ele abrir a conversa)'} e check-in liberado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
     } else {
-      await sendText(consultora.wa, `Recebido, ${consultora.nome}! Arquivo Excel reconhecido e encaminhado ao Jean. Vale para o seu check-in de amanhã.`);
+      await sendText(consultora.wa, `Recebido, ${consultora.nome}! Arquivo Excel reconhecido${entregueAoJean ? ' e encaminhado ao Jean' : ' (repasso ao Jean assim que ele abrir a conversa)'}. Vale para o seu check-in de amanhã.`);
     }
     log('Planilha Excel recebida:', consultora.nome, media.filename || media.mime || '');
     return;
@@ -1002,6 +1049,12 @@ async function handleConsultoraMessage(consultora, text, media = null) {
 async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
   if (isPortalRelay(from)) { log('Número relay de portal ignorado (não é o cliente):', from, type || ''); return; }
+  if (sameWa(from, JEAN_COMERCIAL_NOVO)) {
+    // Mensagem do Jean abre a janela de 24h: entrega planilhas pendentes.
+    const entregues = await tentarEntregarPlanilhasJean('janela aberta pelo Jean');
+    log('Mensagem interna do Comercial Novo ignorada:', from, entregues ? `(${entregues} planilha(s) entregue(s))` : '');
+    return;
+  }
   if (type === 'unsupported' || ((!text || !String(text).trim()) && !media && type && !['text','button','interactive'].includes(type))) {
     // Jean (2026-12-16): quando for assim, mandar o "print" da conversa para ele.
     const leadExistente = Object.values(state.leads).find((l) => sameWa(l.phone, from));
@@ -1028,7 +1081,6 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   const consultora = consultoraByWa(from);
   if (consultora) return handleConsultoraMessage(consultora, text || '', media || null);
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
-  if (sameWa(from, JEAN_COMERCIAL_NOVO)) { log('Mensagem interna ignorada:', from); return; }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia thania isabele')) {
     await sendText('554187481107', 'Novo lead (encaminhado pelo Jean):\nNome: Thania Gouveia Campos\nTelefone: +55 41 99570-3557 (https://wa.me/5541995703557)\nE-mail: thania.gouveia.psico@gmail.com\nImóvel: CA00636 Atuba, locação R$ 4.580,00\nMensagem dela: Qual imóvel? Me envia o link dele, por favor.');
     await sendText(from, 'Thania encaminhada para a Isabele.');
@@ -1387,6 +1439,8 @@ function statusSummary() {
     templates: TEMPLATES,
     consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id], planilha_checkin_hoje: planilhaRecebidaHoje(c.id, day), checkin_aguardando_planilha: !!((state.checkinPendentePlanilha || {})[day] || {})[c.id] })),
     roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
+    planilhas_pendentes_jean: (state.planilhasParaJean || []).filter((r) => !r.entregueEm).map((r) => ({ consultora: r.consultoraNome, arquivo: r.filename, recebida_em: r.recebidaEm, tentativas: r.tentativas, ultimo_erro: r.ultimoErro })),
+    planilhas_entregues_jean: (state.planilhasParaJean || []).filter((r) => r.entregueEm).length,
     leads_total: leads.length,
     leads_detalhe: leads.map(l=>{
       const conv = state.conversations[normalizeWa(l.phone)] || {};
