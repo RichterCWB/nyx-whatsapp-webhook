@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-16-planilha-entrega-jean';
+const JULIA_VERSAO = '2026-12-16-dialogo-humanizado';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -64,12 +64,17 @@ const CONSULTORAS = [
   { id: 'franciele', nome: 'Franciele', wa: '554188217730' },
   { id: 'isabele', nome: 'Isabele', wa: '554187481107' }, // número do oi dela em 2026-12-11
 ];
+// Mapa da equipe (Jean, 2026-12-16): Júlio é o Administrativo; no telefone
+// do Financeiro atende a Bruna ou outros nomes femininos (não presumir que
+// é a Bruna); Isabele e Franciele são as corretoras/consultoras; Nicoly
+// (grafia do Jean) é a vistoria. Número interno nunca entra em
+// qualificação de lead: a Júlia dialoga, entende o que precisam e ajuda.
 const SETORES = {
-  administrativo: { nome: 'Administrativo e Reparos', wa: '554192115105' },
-  financeiro: { nome: 'Financeiro', wa: '554135030439' },
+  administrativo: { nome: 'Administrativo e Reparos', responsavel: 'Júlio', wa: '554192115105' },
+  financeiro: { nome: 'Financeiro', responsavel: null, wa: '554135030439' },
 };
 const JEAN_COMERCIAL_NOVO = '554187174779';
-// Nicole, vistoriadora Jb9: contato vem de variável de ambiente no Railway
+// Nicoly, vistoriadora Jb9: contato vem de variável de ambiente no Railway
 // (NICOLE_WA, só dígitos com DDI). Sem ela, dúvidas de vistoria viram recado
 // para o Jean no Comercial Novo até o contato ser vinculado.
 const NICOLE_WA = (process.env.NICOLE_WA || '').replace(/\D/g, '');
@@ -353,8 +358,11 @@ function triage(text) {
   if (lead) return 'lead';
   if (financeiro) return 'financeiro';
   if (administrativo) return 'administrativo';
-  // sem sinal de portal/site nem de locação/venda de imóvel: setor, não lead
-  return 'administrativo';
+  // Sem sinal de portal/site, de locação/venda de imóvel nem de setor:
+  // ainda não sabemos o que a pessoa precisa. A Júlia conversa primeiro
+  // para entender (Jean, 2026-12-16: diálogo humanizado, não chatbot) —
+  // nada de qualificação nem de jogar no Administrativo no escuro.
+  return 'desconhecido';
 }
 
 // FAQ do roteiro aprovado — responde e continua a qualificação.
@@ -368,7 +376,7 @@ function faqReply(text, data = {}) {
   if (/caucao|garantia/.test(t) && /como|quanto|funciona|valor/.test(t))
     return 'Nosso foco é caução: são 3 aluguéis brutos, e pode parcelar no cartão em até 12x (juros da maquininha por conta do cliente; não é no boleto junto com o aluguel). Funciona assim: reserva de 50% do aluguel para segurar o imóvel, na assinatura os outros 50% e os 3 cauções, e o próximo aluguel só vence 30 dias depois da entrada. Fora isso, só a vistoria (15% do valor da proposta aceita), sem outras taxas.';
   if (/vistoria/.test(t) && /quanto|valor|preco|custa/.test(t))
-    return 'A vistoria é 15% do valor da proposta aceita, paga direto para a vistoriadora. Quem faz é a Nicole, nossa vistoriadora; qualquer dúvida sobre a vistoria em si eu direciono para ela.';
+    return 'A vistoria é 15% do valor da proposta aceita, paga direto para a vistoriadora. Quem faz é a Nicoly, nossa vistoriadora; qualquer dúvida sobre a vistoria em si eu direciono para ela.';
   if (/voces (tem|trabalham com|so tem)|outro imovel|outros imoveis|link de outro/.test(t))
     return 'A gente trabalha como consultoria imobiliária: nosso trabalho é localizar o imóvel certo para você, não só esse do anúncio. Se ele não for o ideal, pode me mandar links de outros imóveis, até de outras imobiliárias, que tentamos trazer para a nossa carteira e alugar para você no nosso modelo.';
   if (/iptu/.test(t))
@@ -426,14 +434,16 @@ async function aiHook(context) {
 function juliaSystemPrompt(lead, mode = 'qualificacao') {
   const d = lead.data;
   const posEncaminhamento = mode === 'pos_encaminhamento';
-  const tipo = d.tipo === 'captacao' ? 'CAPTAÇÃO (a pessoa quer deixar o imóvel dela com a Jb9 para vender ou alugar)'
+  const descoberta = mode === 'descoberta';
+  const tipo = descoberta ? 'PRIMEIRO CONTATO sem contexto ainda (não sabemos o que a pessoa precisa)'
+    : d.tipo === 'captacao' ? 'CAPTAÇÃO (a pessoa quer deixar o imóvel dela com a Jb9 para vender ou alugar)'
     : d.tipo === 'venda' ? 'COMPRA de imóvel' : 'LOCAÇÃO de imóvel';
   return `Você é a Júlia, do pré-atendimento e consultoria da Jb9 Imóveis (Curitiba), atendendo no WhatsApp da empresa. Você conversa como uma pessoa de verdade: calorosa, direta, sem repetir frases, reconhecendo o que o cliente acabou de dizer antes de perguntar a próxima coisa. Mensagens curtas de WhatsApp (1 a 3 frases), no máximo uma pergunta por mensagem. Nunca diga que é IA nem robô; se perguntarem, diga que é do pré-atendimento da Jb9 e que a consultora assume na sequência.
 
 CONTEXTO DESTE ATENDIMENTO: ${tipo}. Nome do cliente: ${lead.name || 'ainda não sabemos'}. Imóvel de interesse: ${d.imovel || 'não informado'}${d.valor ? ` (valor anunciado de referência: R$ ${d.valor})` : ''}. Origem: ${lead.origem}.
 Dados já coletados (não pergunte de novo o que já está aqui): ${JSON.stringify(d)}.
 
-${posEncaminhamento ? `SITUAÇÃO ATUAL: este cliente JÁ foi registrado e o atendimento dele já está com a consultora (ela chama no primeiro horário / já foi acionada). Ele voltou a falar com você, provavelmente com uma dúvida. SEU OBJETIVO AGORA: responder a dúvida dele de verdade, com o que você sabe da Jb9, de forma calorosa e direta. NUNCA responda só "já está tudo anotado" nem repita uma frase genérica — se ele perguntou, ele quer a resposta. Não peça de novo dados já coletados, não recomece a qualificação e não prometa horário exato de retorno. Se ele trouxer um detalhe novo (disponibilidade, preferência, outro imóvel), agradeça, registre em "dados" quando couber e diga que já passa para a consultora. Marque encaminhar=false sempre.` : `SEU OBJETIVO: entender o cliente e coletar, de forma natural e sem encurralar, o que falta para a consultora atender bem:
+${descoberta ? `SITUAÇÃO ATUAL: a pessoa acabou de chamar no WhatsApp da empresa e ainda NÃO sabemos o que ela precisa — pode ser procurar imóvel para alugar/comprar, deixar um imóvel com a gente, um assunto financeiro/administrativo, vistoria ou falar com o Jean. SEU OBJETIVO AGORA: conversar como gente para entender a necessidade dela. Cumprimente, apresente-se brevemente como Júlia, do pré-atendimento da Jb9, e pergunte de forma aberta como pode ajudar / o que ela procura. NÃO pergunte prazo de mudança, teto de aluguel nem garantia — qualificação só depois que ficar claro que ela procura imóvel. Não presuma que é lead. Se ela já tiver dito algo concreto, reconheça e aprofunde com uma pergunta natural. Marque encaminhar=false sempre.` : posEncaminhamento ? `SITUAÇÃO ATUAL: este cliente JÁ foi registrado e o atendimento dele já está com a consultora (ela chama no primeiro horário / já foi acionada). Ele voltou a falar com você, provavelmente com uma dúvida. SEU OBJETIVO AGORA: responder a dúvida dele de verdade, com o que você sabe da Jb9, de forma calorosa e direta. NUNCA responda só "já está tudo anotado" nem repita uma frase genérica — se ele perguntou, ele quer a resposta. Não peça de novo dados já coletados, não recomece a qualificação e não prometa horário exato de retorno. Se ele trouxer um detalhe novo (disponibilidade, preferência, outro imóvel), agradeça, registre em "dados" quando couber e diga que já passa para a consultora. Marque encaminhar=false sempre.` : `SEU OBJETIVO: entender o cliente e coletar, de forma natural e sem encurralar, o que falta para a consultora atender bem:
 - LOCAÇÃO: prazo para mudar; teto de aluguel mensal confortável; o que é imprescindível no imóvel; ideia de garantia do cliente (pergunte aberto, deixe ele explicar); melhores dias/horários para visitar.
 - COMPRA: prazo para comprar; forma de pagamento (à vista ou financiamento).
 - CAPTAÇÃO (enxuta): só nome, se é venda ou locação e valor aproximado pretendido. Não peça bairro, tipo, prazo nem detalhes — a consultora levanta no contato. Assim que tiver esses três, encaminhe.`}
@@ -441,7 +451,7 @@ ${posEncaminhamento ? `SITUAÇÃO ATUAL: este cliente JÁ foi registrado e o ate
 COMO A Jb9 TRABALHA (explique quando fizer sentido, sem despejar tudo de uma vez):
 - Consultoria: localizamos o imóvel certo para a pessoa; se o do anúncio não for o ideal, ela pode mandar links de outros imóveis, até de outras imobiliárias, que tentamos trazer para a nossa carteira. Dá para deixar o crédito pré-aprovado pelo CPF antes de achar o imóvel.
 - Garantia: foco em caução (3 aluguéis brutos, parcelável no cartão em até 12x com juros da maquininha por conta do cliente — nunca diga que é no boleto junto com o aluguel); seguro-fiança também atendemos. Fiador e título de capitalização não trabalhamos: se o cliente insistir nesses, pergunte com jeitinho se ele teria condições de caução ou seguro-fiança.
-- Entrada: reserva de 50% do aluguel para segurar o imóvel; na assinatura, os outros 50% e os 3 cauções; próximo aluguel só 30 dias depois da entrada. Nunca apresente como "primeiro aluguel adiantado + caução" nem fale em dupla garantia. Único custo além disso: vistoria de 15% do valor da proposta aceita, paga direto à vistoriadora Nicole. Sem FCI nem outras taxas.
+- Entrada: reserva de 50% do aluguel para segurar o imóvel; na assinatura, os outros 50% e os 3 cauções; próximo aluguel só 30 dias depois da entrada. Nunca apresente como "primeiro aluguel adiantado + caução" nem fale em dupla garantia. Único custo além disso: vistoria de 15% do valor da proposta aceita, paga direto à vistoriadora Nicoly. Sem FCI nem outras taxas.
 - Seguro-fiança: dados de quem assina vão à corretora de seguros parceira, que simula Porto Seguro, Too, Potencial e Tokio Marine; contrata-se a aprovada de menor preço, custo mensal junto com o aluguel a partir de 30 dias da entrada.
 - IPTU: cobrado em 12 avos mensais junto com o aluguel. Condomínio: cliente paga a fatura e envia; no mês seguinte descontamos do aluguel o que por lei não é do inquilino (fundo de obra/reserva).
 - Processo rápido e sem burocracia: assinatura online (D4Sign), análise caso a caso com CPF de quem assina e comprovação de renda no formato que a pessoa tiver; com imóvel liberado e proprietário ágil, entrada em até 48h. Desconto: toda proposta do cliente é levada ao proprietário pela consultora, mesmo fora do usual.
@@ -647,6 +657,65 @@ async function responderPosEncaminhamento(lead, conv, from, text) {
   lead.history.push({ at: new Date().toISOString(), de: 'julia', texto: msg });
   saveStateSoon();
   await sendText(from, msg);
+}
+
+// Primeiro contato sem contexto de imóvel/portal (Jean, 2026-12-16):
+// a Júlia dialoga para entender o que a pessoa precisa — conversa
+// humanizada, não chatbot. Nada de prazo/teto/garantia aqui; a
+// qualificação padrão só começa quando houver sinal de lead (portal/
+// site, código/link de imóvel ou a pessoa dizer que procura alugar/
+// comprar). Se o assunto se revelar financeiro/administrativo/vistoria/
+// captação/recado, a triagem das próximas mensagens roteia normalmente.
+async function responderDescoberta(conv, from, text) {
+  conv.stage = 'conhecendo';
+  conv.history = conv.history || [];
+  conv.history.push({ at: new Date().toISOString(), de: 'cliente', texto: (text || '').slice(0, 300) });
+  conv.descobertaTentativas = (conv.descobertaTentativas || 0) + 1;
+  // IA primeiro, com instrução explícita de entender a intenção.
+  const pseudoLead = { name: conv.name, data: {}, origem: 'whatsapp', history: conv.history };
+  const ai = await geminiQualify(conv, pseudoLead, text || '', 'descoberta');
+  if (ai && !/\b(prazo|teto|garantia|caucao|caução)\b/i.test(ai.reply)) {
+    conv.history.push({ at: new Date().toISOString(), de: 'julia', texto: ai.reply.slice(0, 500) });
+    saveStateSoon();
+    await sendText(from, ai.reply);
+    return;
+  }
+  // Fallback humanizado e variado, sem repetir frase.
+  const primeiroNome = conv.name ? ', ' + conv.name.split(' ')[0] : '';
+  const hora = spParts().hour;
+  const saudacao = hora < 12 ? 'Bom dia' : hora < 18 ? 'Boa tarde' : 'Boa noite';
+  const aberturas = [
+    `${saudacao}${primeiroNome}! Aqui é a Júlia, do pré-atendimento da Jb9 Imóveis. Como posso te ajudar? Me conta o que você procura.`,
+    `Oi${primeiroNome}, tudo bem? Sou a Júlia, do pré-atendimento da Jb9. Me conta: o que você está precisando?`,
+    `${saudacao}${primeiroNome}! Júlia, da Jb9 Imóveis, por aqui. Como posso ajudar você hoje?`,
+  ];
+  const continuacoes = [
+    'Entendi. E me conta um pouquinho mais: é sobre procurar um imóvel, deixar um imóvel com a gente ou algum outro assunto?',
+    'Certo! Para eu te direcionar para a pessoa certa: você procura imóvel para alugar ou comprar, quer deixar um imóvel com a Jb9, ou é outro assunto (financeiro, administrativo, vistoria)?',
+    'Sem problema, me explica do seu jeito o que você precisa que eu já te ajudo ou chamo quem resolve.',
+  ];
+  const lista = conv.descobertaTentativas <= 1 ? aberturas : continuacoes;
+  const msg = lista[(conv.descobertaTentativas - 1) % lista.length];
+  conv.history.push({ at: new Date().toISOString(), de: 'julia', texto: msg });
+  saveStateSoon();
+  await sendText(from, msg);
+}
+
+// Jean (pessoal ou Comercial Novo) nunca é lead: fora dos comandos-gatilho,
+// a Júlia reconhece, confirma recebimento e pergunta o que ele precisa —
+// resposta humana e breve, sem pergunta de qualificação (Jean, 2026-12-16).
+async function responderJean(from, text, extra = '') {
+  const t = norm(text || '');
+  let msg;
+  if (/^(oi|ola|opa|bom dia|boa tarde|boa noite)\b/.test(t) || t.length <= 12) {
+    msg = `Oi, Jean! Recebido por aqui.${extra} O que você precisa?`;
+  } else if (/\b(obrigado|valeu|perfeito|beleza|ok|certo|entendi)\b/.test(t)) {
+    msg = `Combinado, Jean!${extra} Qualquer coisa me chama por aqui.`;
+  } else {
+    msg = `Recebido, Jean.${extra} Me conta o que você precisa que eu já providencio — ou, se for um comando, é só mandar do jeito de sempre.`;
+  }
+  await sendText(from, msg);
+  log('Mensagem do Jean respondida (sem qualificação):', from, (text || '').slice(0, 80));
 }
 
 // ---------- roleta / check-in ----------
@@ -944,6 +1013,10 @@ function meusLeads(consultora){return Object.values(state.leads).filter(l=>l.con
 function leadLinha(l){return `${l.abc?'['+l.abc+'] ':''}${l.name||'sem nome'} — ${l.data.imovel||'imóvel não informado'} — ${l.status}${l.etapa?' / '+l.etapa:''}`;}
 async function handleSetorMessage(kind, from, text){
   const t=norm(text); const setor=SETORES[kind];
+  // Equipe interna: cumprimento pelo nome quando a pessoa é conhecida
+  // (Júlio no Administrativo); no Financeiro atende a Bruna ou outras
+  // colegas, então trata como equipe do Financeiro, sem presumir nome.
+  const cumprimento = setor.responsavel ? `Oi, ${setor.responsavel}!` : 'Oi, pessoal do Financeiro!';
   const recados=state.sectorRoutings.filter(r=>r.setor===kind);
   if(/recebido|ok/.test(t)){
     const r=[...recados].reverse().find(x=>!x.recebidoEm);
@@ -958,7 +1031,14 @@ async function handleSetorMessage(kind, from, text){
     await sendText(from,`Recados de hoje (${setor.nome}):\n`+lista.map(r=>`- ${r.name||'sem nome'} (+${r.from}): ${r.text}${r.recebidoEm?' [recebido]':''}`).join('\n')+'\n\nResponda "recebido" para confirmar o último pendente.');
     return;
   }
-  await sendText(from,`Oi! Aqui é a Júlia. Para o ${setor.nome} eu posso: mostrar os "recados de hoje" e marcar "recebido" quando confirmarem. É só me pedir.`);
+  // Diálogo humano primeiro: entender o que a equipe precisa, sem
+  // qualificação de lead e sem menu de robô.
+  if (/^(oi|ola|opa|bom dia|boa tarde|boa noite)\b/.test(t) || t.length <= 12) {
+    await sendText(from, `${cumprimento} Aqui é a Júlia. O que você precisa? Se quiser, peço os "recados de hoje" do ${setor.nome}.`);
+  } else {
+    await sendText(from, `${cumprimento} Recebido. Me conta um pouquinho mais do que você precisa que eu já ajudo ou encaminho para quem resolve. Para ver os recados do setor, é só pedir "recados de hoje".`);
+  }
+  log('Mensagem interna de setor respondida:', kind, (text || '').slice(0, 80));
 }
 
 // ---------- mensagens de consultoras (check-in / OK do lead) ----------
@@ -1050,9 +1130,10 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
   if (isPortalRelay(from)) { log('Número relay de portal ignorado (não é o cliente):', from, type || ''); return; }
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) {
-    // Mensagem do Jean abre a janela de 24h: entrega planilhas pendentes.
+    // Mensagem do Jean abre a janela de 24h: entrega planilhas pendentes
+    // e responde de forma humana e breve (nunca qualificação de lead).
     const entregues = await tentarEntregarPlanilhasJean('janela aberta pelo Jean');
-    log('Mensagem interna do Comercial Novo ignorada:', from, entregues ? `(${entregues} planilha(s) entregue(s))` : '');
+    await responderJean(from, text || '', entregues ? ` Te mandei ${entregues} planilha(s) que estava(m) pendente(s).` : '');
     return;
   }
   if (type === 'unsupported' || ((!text || !String(text).trim()) && !media && type && !['text','button','interactive'].includes(type))) {
@@ -1081,6 +1162,16 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   const consultora = consultoraByWa(from);
   if (consultora) return handleConsultoraMessage(consultora, text || '', media || null);
   const setorKind=setorByWa(from); if (setorKind) return handleSetorMessage(setorKind, from, text || '');
+  if (NICOLE_WA && sameWa(from, NICOLE_WA)) {
+    await sendText(from, 'Oi, Nicoly! Aqui é a Júlia. Recebido por aqui — o que você precisa? Se for sobre alguma vistoria, me conta que eu já ajudo ou encaminho.');
+    log('Mensagem interna da Nicoly (vistoria) respondida:', (text || '').slice(0, 80));
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia plaza isabele')) {
+    await sendText('554187481107', 'Isa, a Plaza Imóveis tá aguardando retorno desde segunda sobre o terreno no Alto (venda) e cobrou hoje de manhã. Pode chamar eles hoje, por favor?\nTelefone: +55 41 99103-300 (https://wa.me/554199103300)');
+    await sendText(from, 'Plaza Imóveis encaminhada para a Isabele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia thania isabele')) {
     await sendText('554187481107', 'Novo lead (encaminhado pelo Jean):\nNome: Thania Gouveia Campos\nTelefone: +55 41 99570-3557 (https://wa.me/5541995703557)\nE-mail: thania.gouveia.psico@gmail.com\nImóvel: CA00636 Atuba, locação R$ 4.580,00\nMensagem dela: Qual imóvel? Me envia o link dele, por favor.');
     await sendText(from, 'Thania encaminhada para a Isabele.');
@@ -1179,6 +1270,14 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
     return;
   }
 
+  // Jean no número pessoal, fora dos comandos-gatilho acima: reconhece e
+  // pergunta o que ele precisa. Nunca entra em qualificação de lead,
+  // mesmo que exista lead antigo dele aberto no estado.
+  if (sameWa(from, JEAN_PESSOAL)) {
+    await responderJean(from, text || '');
+    return;
+  }
+
   const key = normalizeWa(from);
   const conv = state.conversations[key] || (state.conversations[key] = {
     phone: from, name: name || null, stage: 'novo', leadId: null,
@@ -1192,6 +1291,9 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   // conversa já aberta com a Júlia não desvia para setor — exceto cobrança
   // de repasse/boleto ou aluguel não recebido, que vai sempre ao Financeiro
   if (existing && (kind === 'administrativo' || kind === 'financeiro') && !isFinanceiroForte(text || '')) kind = 'lead';
+  // quem já está em conversa/qualificação continua nela, mesmo respondendo
+  // algo sem sinal novo de lead ("ok", "pode ser", etc.)
+  if (existing && kind === 'desconhecido') kind = 'lead';
 
   if (kind === 'optout') {
     conv.optOut = true; conv.stage = 'optout';
@@ -1202,16 +1304,23 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   }
   if (conv.optOut && kind !== 'lead') return;
 
+  // Sem contexto ainda: dialogar para entender a necessidade antes de
+  // qualquer abordagem padrão. Não cria lead nem roteia no escuro.
+  if (kind === 'desconhecido') {
+    await responderDescoberta(conv, from, text || '');
+    return;
+  }
+
   if (kind === 'vistoria') {
     state.sectorRoutings.push({ at: new Date().toISOString(), setor: 'vistoria', from, name: conv.name, text });
     saveStateSoon();
-    await sendText(from, `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Dúvida de vistoria é com a Nicole, nossa vistoriadora: já passei seu recado para ela com seu telefone, e ela te retorna.`);
+    await sendText(from, `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Dúvida de vistoria é com a Nicoly, nossa vistoriadora: já passei seu recado para ela com seu telefone, e ela te retorna.`);
     if (NICOLE_WA) {
       await sendText(NICOLE_WA, `Dúvida de vistoria (WhatsApp da empresa):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
     } else {
-      await sendText(JEAN_COMERCIAL_NOVO, `Dúvida de vistoria para a Nicole (contato dela ainda não vinculado na Júlia):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
+      await sendText(JEAN_COMERCIAL_NOVO, `Dúvida de vistoria para a Nicoly (contato dela ainda não vinculado na Júlia):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
     }
-    log('Triagem -> vistoria (Nicole)', from, NICOLE_WA ? 'direto' : 'via Jean');
+    log('Triagem -> vistoria (Nicoly)', from, NICOLE_WA ? 'direto' : 'via Jean');
     return;
   }
   if (kind === 'financeiro' || kind === 'administrativo') {
@@ -1221,16 +1330,29 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
     const forte = kind === 'financeiro' && isFinanceiroForte(text || '');
     await sendText(from, forte
       ? `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Entendi a urgência: já encaminhei sua mensagem ao nosso Financeiro com seu telefone para verificarem o repasse/boleto. Se preferir chamar direto: https://wa.me/${setor.wa}`
-      : `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Isso é com o nosso ${setor.nome}, já passei seu recado para eles com seu telefone. Se preferir chamar direto: https://wa.me/${setor.wa}`);
-    await sendText(setor.wa, `Recado do WhatsApp da empresa (${kind}${forte ? ' — cobrança repasse/boleto/aluguel não recebido' : ''}):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from} (https://wa.me/${from})\nMensagem: ${text}`);
+      : `Oi${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, do pré-atendimento da Jb9. Isso é com ${setor.responsavel ? `o ${setor.responsavel}, do nosso ${setor.nome}` : `o nosso ${setor.nome}`}, já passei seu recado com seu telefone. Se preferir chamar direto: https://wa.me/${setor.wa}`);
+    await sendText(setor.wa, `${setor.responsavel ? `Recado para o ${setor.responsavel} ` : 'Recado '}do WhatsApp da empresa (${kind}${forte ? ' — cobrança repasse/boleto/aluguel não recebido' : ''}):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from} (https://wa.me/${from})\nMensagem: ${text}`);
     log('Triagem ->', kind, from);
     return;
   }
-  if (kind === 'recado_jean') {
+  if (kind === 'recado_jean' || conv.stage === 'aguardando_recado_jean') {
+    // Secretária do Jean (Jean, 2026-12-16): o que vier para ele, a Júlia
+    // atende, entende o assunto e encaminha. Se a pessoa só pediu para
+    // falar com o Jean sem dizer o assunto, pergunta antes de encaminhar.
+    const soPediuJean = kind === 'recado_jean' && conv.stage !== 'aguardando_recado_jean' && !existing
+      && norm(text).replace(/^(oi|ola|bom dia|boa tarde|boa noite)[,.! ]*/, '').length < 45
+      && !/\b(sobre|referente|assunto|proposta|contrato|imovel|aluguel|venda|reuniao|documento)\b/.test(norm(text));
+    if (soPediuJean) {
+      conv.stage = 'aguardando_recado_jean';
+      saveStateSoon();
+      await sendText(from, `Claro${conv.name ? ', ' + conv.name.split(' ')[0] : ''}! Aqui é a Júlia, da Jb9. O Jean está em atendimento agora, mas eu anoto e passo para ele na hora. Sobre o que você quer falar com ele?`);
+      return;
+    }
+    conv.stage = 'recado_jean_enviado';
     state.recados.push({ at: new Date().toISOString(), from, name: conv.name, text });
     saveStateSoon();
-    await sendText(from, 'Claro! Anotei seu recado e já encaminhei para o Jean. Ele te retorna por aqui.');
-    await sendText(JEAN_COMERCIAL_NOVO, `Recado para você (WhatsApp da empresa):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from}\nMensagem: ${text}`);
+    await sendText(from, 'Perfeito, anotei e já encaminhei para o Jean com seu telefone. Ele te retorna assim que sair do atendimento.');
+    await sendText(JEAN_COMERCIAL_NOVO, `Recado para você (WhatsApp da empresa):\nNome: ${conv.name || 'não informado'}\nTelefone: +${from} (https://wa.me/${from})\nMensagem: ${text}`);
     log('Recado para Jean de', from);
     return;
   }
