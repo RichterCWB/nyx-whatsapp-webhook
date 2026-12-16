@@ -444,6 +444,7 @@ COMO A Jb9 TRABALHA (explique quando fizer sentido, sem despejar tudo de uma vez
 - Seguro-fiança: dados de quem assina vão à corretora de seguros parceira, que simula Porto Seguro, Too, Potencial e Tokio Marine; contrata-se a aprovada de menor preço, custo mensal junto com o aluguel a partir de 30 dias da entrada.
 - IPTU: cobrado em 12 avos mensais junto com o aluguel. Condomínio: cliente paga a fatura e envia; no mês seguinte descontamos do aluguel o que por lei não é do inquilino (fundo de obra/reserva).
 - Processo rápido e sem burocracia: assinatura online (D4Sign), análise caso a caso com CPF de quem assina e comprovação de renda no formato que a pessoa tiver; com imóvel liberado e proprietário ágil, entrada em até 48h. Desconto: toda proposta do cliente é levada ao proprietário pela consultora, mesmo fora do usual.
+- RECESSO DE FIM DE ANO (Jean, 2026-12-16): fechamos para atendimento presencial em 18/12 às 15h e retornamos em 04/01 às 9h30; nesse período fica somente plantão comercial pelo WhatsApp. Se o cliente perguntar de horário/visita nesse período, informe o recesso e que o plantão comercial segue atendendo por aqui.
 - Visita: quem agenda é a consultora (a maioria das chaves fica com o proprietário); você só registra a disponibilidade.
 - Captação (diferenciais para o proprietário, use quando ele perguntar ou para valorizar a proposta): avaliação gratuita; taxa administrativa promocional de 6% com assessoria jurídica, administrativa e financeira inclusa; repassamos o primeiro aluguel em 30 dias da data de entrada do inquilino (não 60 dias); análise de crédito e de risco do inquilino antes de fechar, muitas vezes feita antes mesmo da visita; vistoria extremamente minuciosa, com laudo, fotos de tudo e vídeo de tudo que tem movimento, custeada pelo inquilino — segurança para o proprietário no processo inteiro; processo rápido e desburocratizado, com atendimento humanizado e uma vasta carteira de clientes já pré-aprovados; prazo médio de locação de 7 a 15 dias quando o imóvel está dentro do valor de mercado. Nosso foco de locação é imóvel acima de R$ 3 mil/mês: se o valor pretendido de locação ficar abaixo disso, mencione esse foco com jeitinho, sem descartar a pessoa, e encaminhe mesmo assim para a consultora avaliar. A consultora avalia o valor de mercado e confirma as condições do caso.
 
@@ -924,7 +925,8 @@ async function handleConsultoraMessage(consultora, text, media = null) {
     state.planilhasCheckin[day][consultora.id] = new Date().toISOString();
     saveStateSoon();
     await sendText(JEAN_COMERCIAL_NOVO, `Planilha Excel atualizada da ${consultora.nome} recebida às ${horaSP()} (${media.filename || 'arquivo Excel'}). Encaminhando o arquivo para você.`);
-    await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, `Planilha atualizada — ${consultora.nome}`);
+    const envioPlanilha = await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, `Planilha atualizada — ${consultora.nome}`);
+    if (!envioPlanilha?.ok) await sendText(JEAN_COMERCIAL_NOVO, `⚠️ A planilha da ${consultora.nome} chegou, mas o arquivo não foi entregue aqui. Me avisa que reenvio.`);
     if (regraPlanilhaAtiva(day) && (pendentePlanilha || !((state.checkins[day] || {})[consultora.id]))) {
       await completarCheckin(consultora);
       await sendText(consultora.wa, `Recebido, ${consultora.nome}! Arquivo Excel reconhecido, encaminhado ao Jean e check-in liberado às ${horaSP()}. Você já está na roleta de leads de hoje.`);
@@ -997,11 +999,18 @@ async function handleConsultoraMessage(consultora, text, media = null) {
 }
 
 // ---------- entrada principal ----------
-async function handleInbound({ from, name, text, type, media }) {
+async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
   if (isPortalRelay(from)) { log('Número relay de portal ignorado (não é o cliente):', from, type || ''); return; }
-  if ((!text || !String(text).trim()) && !name && type && !['text','button','interactive'].includes(type)) {
-    log('Mensagem sem texto/nome ignorada, sem criar lead vazio:', from, type); return;
+  if (type === 'unsupported' || ((!text || !String(text).trim()) && !media && type && !['text','button','interactive'].includes(type))) {
+    // Jean (2026-12-16): quando for assim, mandar o "print" da conversa para ele.
+    const leadExistente = Object.values(state.leads).find((l) => sameWa(l.phone, from));
+    const historico = leadExistente?.history?.slice(-8).map((h) => `${h.de === 'julia' ? 'Júlia' : 'Cliente'}: ${h.texto}`).join('\n');
+    await sendText(JEAN_COMERCIAL_NOVO, `Mensagem não suportada no WhatsApp da empresa (print da conversa):\nNome: ${name || leadExistente?.name || 'não informado'}\nTelefone: ${displayWa(from)} (https://wa.me/${from})\nTipo: ${type}${detalhe ? `\nDetalhe: ${detalhe}` : ''}${historico ? `\n\nConversa até aqui:\n${historico}` : '\n\nSem conversa anterior registrada.'}`);
+    if (!consultoraByWa(from) && !setorByWa(from) && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO)) {
+      await sendText(from, 'Oi! Recebi sua mensagem, mas esse formato não abriu por aqui. Me conta por texto o que você procura, que já te ajudo. 😊');
+    }
+    return;
   }
   // Mídia recebida (imagem/documento/áudio/vídeo): Jean pediu para encaminhar a ele.
   if (media && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO) && !(consultoraByWa(from) && ehArquivoExcel(media))) {
@@ -1447,13 +1456,14 @@ const server = http.createServer((req, res) => {
                 const mediaObj = m[m.type] || null;
                 const text = m.text?.body || m.button?.text || m.interactive?.button_reply?.title || m.interactive?.list_reply?.title || mediaObj?.caption || null;
                 const media = ['image','document','audio','video','sticker'].includes(m.type) && mediaObj?.id ? { type: m.type, id: mediaObj.id, filename: mediaObj.filename || null, mime: mediaObj.mime_type || null } : null;
+                const detalhe = m.type === 'unsupported' || !text ? JSON.stringify({ errors: m.errors || null, chaves: Object.keys(m) }).slice(0, 500) : null;
                 const lead = {
                   received_at: new Date().toISOString(), message_id: m.id, from: m.from,
-                  name: contact.profile?.name || null, type: m.type, text, timestamp: m.timestamp,
+                  name: contact.profile?.name || null, type: m.type, text, timestamp: m.timestamp, detalhe,
                 };
                 if (saveLead(lead)) log('Mensagem salva:', lead.from, lead.name, lead.text);
                 saveStateSoon();
-                await handleInbound({ from: m.from, name: lead.name, text, type: m.type, media });
+                await handleInbound({ from: m.from, name: lead.name, text, type: m.type, media, detalhe });
               }
               if (value.statuses) log('Status:', JSON.stringify(value.statuses).slice(0, 300));
             }
