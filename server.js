@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-16-dialogo-humanizado';
+const JULIA_VERSAO = '2026-12-17-reenvia-gabriella';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -99,6 +99,25 @@ function normalizeWa(wa) {
   if (/^\d{10,11}$/.test(d)) d = `55${d}`;
   const m = d.match(/^55(\d{2})9(\d{8})$/);
   return m ? `55${m[1]}${m[2]}` : d;
+}
+
+// Link do imóvel p/ primeiro contato (Jean, 16/12): cliente clica em vários
+// anúncios e precisa se localizar — puxar o link do site pela referência.
+async function linkImovel(b){
+  if(b && b.link) return b.link;
+  const m=String((b&&b.imovel)||'').match(/\b([A-Za-z]{2}\d{5})\b/);
+  if(!m) return (b&&b.imovel)||'imóvel de interesse';
+  const ref=`https://www.jb9.com.br/imoveis/referencia-${m[1].toLowerCase()}/`;
+  try{
+    // Jean, 16/12: mandar o link direto do anúncio clicado, não a busca por
+    // referência (retrabalho p/ o cliente). A página de referência lista o
+    // imóvel com o link direto /alugar/... ou /comprar/...
+    const r=await fetch(ref,{headers:{'User-Agent':'Mozilla/5.0'}});
+    const html=await r.text();
+    const d=html.match(/href="\/(alugar|comprar)\/[^"]*?\/\d+"/);
+    if(d) return 'https://www.jb9.com.br'+d[0].slice(6,-1);
+  }catch(e){ log('Erro resolvendo link direto', m[1], e.message); }
+  return ref;
 }
 function displayWa(wa){const d=String(wa||'').replace(/\D/g,'');const m=d.match(/^55(\d{2})(\d{8})$/);return m?`55${m[1]}9${m[2]}`:d;}
 // Números relay/máscara do Grupo OLX (Zap/VivaReal/OLX): quem manda é o portal,
@@ -1167,6 +1186,11 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
     log('Mensagem interna da Nicoly (vistoria) respondida:', (text || '').slice(0, 80));
     return;
   }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('reenvia gabriella franciele')) {
+    await sendText(CONSULTORAS[0].wa, 'Lead (reenviado pelo Jean) — Gabriella Valentim, +55 61 99148-2101 (https://wa.me/5561991482101). AP00621 Novo Mundo, locação R$ 3.250, teto R$ 4.000, prazo depois de 01/01, pet, garantia tanto faz. Pode chamar, por favor?');
+    await sendText(from, 'Gabriella reenviada para a Franciele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia plaza isabele')) {
     await sendText('554187481107', 'Isa, a Plaza Imóveis tá aguardando retorno desde segunda sobre o terreno no Alto (venda) e cobrou hoje de manhã. Pode chamar eles hoje, por favor?\nTelefone: +55 41 99103-300 (https://wa.me/554199103300)');
     await sendText(from, 'Plaza Imóveis encaminhada para a Isabele.');
@@ -1675,7 +1699,7 @@ const server = http.createServer((req, res) => {
             state.conversations[phone]={name:b.nome||existing.name||null,leadId:existing.id,stage:'novo',lastAt:new Date().toISOString()};
             saveStateSoon();
             const nomeRep=(b.nome||existing.name||'tudo bem').split(' ')[0];
-            await sendTemplate(phone,TEMPLATES.primeiro_contato_email,[nomeRep,b.link||b.imovel||'imóvel de interesse']);
+            await sendTemplate(phone,TEMPLATES.primeiro_contato_email,[nomeRep,await linkImovel(b)]);
             const consRep=CONSULTORAS.find(c=>c.id===existing.consultora);
             if(consRep) await sendText(consRep.wa,`Correção de telefone do lead ${existing.name||nomeRep}: o número certo é https://wa.me/${displayWa(phone)} — ignore o link anterior sem DDI. A Júlia chamou o cliente de novo para qualificar e te reenvia com os dados.`);
             res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,reparado:true,lead:existing.id}));return;
@@ -1686,7 +1710,7 @@ const server = http.createServer((req, res) => {
         state.conversations[phone]={name:b.nome||null,leadId:lead.id,stage:'novo',lastAt:new Date().toISOString()};
         saveStateSoon();
         const nome=(b.nome||'tudo bem').split(' ')[0];
-        await sendTemplate(phone,TEMPLATES.primeiro_contato_email,[nome,b.link||b.imovel||'imóvel de interesse']);
+        await sendTemplate(phone,TEMPLATES.primeiro_contato_email,[nome,await linkImovel(b)]);
         res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,lead:lead.id}));
       } catch(e){res.writeHead(500,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,erro:e.message}));}
     });
