@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-17-recesso-atendimento-normal';
+const JULIA_VERSAO = '2026-12-17-reenvia-solaris';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -1189,6 +1189,11 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('reenvia gabriella franciele')) {
     await sendText(CONSULTORAS[0].wa, 'Lead (reenviado pelo Jean) — Gabriella Valentim, +55 61 99148-2101 (https://wa.me/5561991482101). AP00621 Novo Mundo, locação R$ 3.250, teto R$ 4.000, prazo depois de 01/01, pet, garantia tanto faz. Pode chamar, por favor?');
     await sendText(from, 'Gabriella reenviada para a Franciele.');
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('reenvia solaris franciele')) {
+    await sendText(CONSULTORAS[0].wa, 'Lead (reenviado pelo Jean) — Loja Solaris Natal, +55 84 99148-4604 (https://wa.me/5584991484604). CA00639 locação R$ 4.450. Encaminhado hoje cedo sem confirmação — pode chamar e confirmar aqui, por favor?');
+    await sendText(from, 'Loja Solaris Natal reenviada para a Franciele.');
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia plaza isabele')) {
