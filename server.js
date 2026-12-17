@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-17-reenvia-gabriella';
+const JULIA_VERSAO = '2026-12-17-recesso-atendimento-normal';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -474,7 +474,7 @@ COMO A Jb9 TRABALHA (explique quando fizer sentido, sem despejar tudo de uma vez
 - Seguro-fiança: dados de quem assina vão à corretora de seguros parceira, que simula Porto Seguro, Too, Potencial e Tokio Marine; contrata-se a aprovada de menor preço, custo mensal junto com o aluguel a partir de 30 dias da entrada.
 - IPTU: cobrado em 12 avos mensais junto com o aluguel. Condomínio: cliente paga a fatura e envia; no mês seguinte descontamos do aluguel o que por lei não é do inquilino (fundo de obra/reserva).
 - Processo rápido e sem burocracia: assinatura online (D4Sign), análise caso a caso com CPF de quem assina e comprovação de renda no formato que a pessoa tiver; com imóvel liberado e proprietário ágil, entrada em até 48h. Desconto: toda proposta do cliente é levada ao proprietário pela consultora, mesmo fora do usual.
-- RECESSO DE FIM DE ANO (Jean, 2026-12-16): fechamos para atendimento presencial em 18/12 às 15h e retornamos em 04/01 às 9h30; nesse período fica somente plantão comercial pelo WhatsApp. Se o cliente perguntar de horário/visita nesse período, informe o recesso e que o plantão comercial segue atendendo por aqui.
+- RECESSO DE FIM DE ANO (Jean, 2026-12-16; esclarecido 2026-12-17): só o atendimento presencial NA IMOBILIÁRIA para — fechamos a loja em 18/12 às 15h e reabrimos em 04/01 às 9h30. O atendimento a clientes novos, visitas aos imóveis e todo o resto CONTINUAM normalmente nesse período, pelo WhatsApp com as consultoras. Se o cliente perguntar de recesso/horário/visita, informe exatamente isso: não dê a entender que a Jb9 para tudo nem que é só plantão reduzido; visita e atendimento seguem normais, só não há atendimento presencial na imobiliária.
 - Visita: quem agenda é a consultora (a maioria das chaves fica com o proprietário); você só registra a disponibilidade.
 - Captação (diferenciais para o proprietário, use quando ele perguntar ou para valorizar a proposta): avaliação gratuita; taxa administrativa promocional de 6% com assessoria jurídica, administrativa e financeira inclusa; repassamos o primeiro aluguel em 30 dias da data de entrada do inquilino (não 60 dias); análise de crédito e de risco do inquilino antes de fechar, muitas vezes feita antes mesmo da visita; vistoria extremamente minuciosa, com laudo, fotos de tudo e vídeo de tudo que tem movimento, custeada pelo inquilino — segurança para o proprietário no processo inteiro; processo rápido e desburocratizado, com atendimento humanizado e uma vasta carteira de clientes já pré-aprovados; prazo médio de locação de 7 a 15 dias quando o imóvel está dentro do valor de mercado. Nosso foco de locação é imóvel acima de R$ 3 mil/mês: se o valor pretendido de locação ficar abaixo disso, mencione esse foco com jeitinho, sem descartar a pessoa, e encaminhe mesmo assim para a consultora avaliar. A consultora avalia o valor de mercado e confirma as condições do caso.
 
