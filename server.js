@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-17-reenvia-solaris';
+const JULIA_VERSAO = '2026-12-18-eduardo-financeiro';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -1232,7 +1232,7 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia eduardo financeiro')) {
-    await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Eduardo\nTelefone: +55 45 99105-0832 (https://wa.me/5545991050832)\nMensagem: Bom dia - ainda não tivemos retorno de nenhuma das notificações');
+    await sendText(SETORES.financeiro.wa, 'Recado do WhatsApp da empresa (financeiro):\nNome: Eduardo\nTelefone: +55 45 99105-0832 (https://wa.me/5545991050832)\nMensagem (18/12): enviou documento apresentando resposta e notificando a imobiliária do novo prazo da restituição da caução (documento na conversa do número corporativo, 10h54). Depois cobrou: "Quem acompanhará?" e "É que já estou aguardando faz um tempo" (11h11). Podem acompanhar e responder a ele, por favor?');
     await sendText(from, 'Eduardo encaminhado ao Financeiro.');
     return;
   }
