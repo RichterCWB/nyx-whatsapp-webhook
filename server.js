@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-18-eduardo-financeiro';
+const JULIA_VERSAO = '2026-12-22-midia-pendente-jean';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -801,6 +801,37 @@ async function tentarEntregarPlanilhasJean(motivo) {
   } finally { entregandoPlanilhasJean = false; }
   return entregues;
 }
+// Mídia p/ Jean (2026-12-22, caso Stephan Garcia): igual às planilhas, a
+// janela de 24h do Comercial Novo pode estar fechada e a imagem se perdia
+// sem registro. Agora fica pendente no estado e reenvia quando o Jean
+// mandar qualquer mensagem do Comercial Novo.
+function registrarMidiaParaJean(from, name, media, legenda) {
+  state.midiasParaJean = state.midiasParaJean || [];
+  const registro = { from, name: name || null, mediaId: media.id, mediaType: media.type, legenda: legenda || null, recebidaEm: new Date().toISOString(), entregueEm: null, tentativas: 0, ultimoErro: null };
+  state.midiasParaJean.push(registro);
+  if (state.midiasParaJean.length > 50) state.midiasParaJean = state.midiasParaJean.slice(-50);
+  saveStateSoon();
+  return registro;
+}
+let entregandoMidiasJean = false;
+async function tentarEntregarMidiasJean(motivo) {
+  if (entregandoMidiasJean) return 0;
+  const pendentes = (state.midiasParaJean || []).filter((r) => !r.entregueEm);
+  if (!pendentes.length) return 0;
+  entregandoMidiasJean = true;
+  let entregues = 0;
+  try {
+    for (const r of pendentes) {
+      r.tentativas += 1;
+      await sendText(JEAN_COMERCIAL_NOVO, `Mídia recebida no WhatsApp da empresa:\nNome: ${r.name || 'não informado'}\nTelefone: ${displayWa(r.from)} (https://wa.me/${r.from})${r.legenda ? `\nLegenda: ${r.legenda}` : ''}`);
+      const envio = await sendMediaById(JEAN_COMERCIAL_NOVO, r.mediaType, r.mediaId, r.legenda || undefined);
+      if (envio?.ok) { r.entregueEm = new Date().toISOString(); r.ultimoErro = null; entregues += 1; log('Mídia entregue ao Jean:', r.name, r.mediaType, `(${motivo})`); }
+      else { r.ultimoErro = envio?.data?.error ? `${envio.data.error.code || ''} ${envio.data.error.message || ''}`.trim().slice(0, 200) : (envio?.reason || 'falha no envio'); log('Mídia pendente p/ Jean (janela 24h?):', r.name, r.mediaType, '-', r.ultimoErro); }
+      saveStateSoon();
+    }
+  } finally { entregandoMidiasJean = false; }
+  return entregues;
+}
 async function completarCheckin(consultora) {
   const day = spParts().date;
   state.checkins[day] = state.checkins[day] || {};
@@ -1152,7 +1183,9 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
     // Mensagem do Jean abre a janela de 24h: entrega planilhas pendentes
     // e responde de forma humana e breve (nunca qualificação de lead).
     const entregues = await tentarEntregarPlanilhasJean('janela aberta pelo Jean');
-    await responderJean(from, text || '', entregues ? ` Te mandei ${entregues} planilha(s) que estava(m) pendente(s).` : '');
+    const midiasEntregues = await tentarEntregarMidiasJean('janela aberta pelo Jean');
+    const extras = [entregues ? `${entregues} planilha(s)` : null, midiasEntregues ? `${midiasEntregues} mídia(s)` : null].filter(Boolean).join(' e ');
+    await responderJean(from, text || '', extras ? ` Te mandei ${extras} que estava(m) pendente(s).` : '');
     return;
   }
   if (type === 'unsupported' || ((!text || !String(text).trim()) && !media && type && !['text','button','interactive'].includes(type))) {
@@ -1167,8 +1200,8 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   }
   // Mídia recebida (imagem/documento/áudio/vídeo): Jean pediu para encaminhar a ele.
   if (media && !sameWa(from, JEAN_PESSOAL) && !sameWa(from, JEAN_COMERCIAL_NOVO) && !(consultoraByWa(from) && ehArquivoExcel(media))) {
-    await sendText(JEAN_COMERCIAL_NOVO, `Mídia recebida no WhatsApp da empresa:\nNome: ${name || 'não informado'}\nTelefone: ${displayWa(from)} (https://wa.me/${from})${text ? `\nLegenda: ${text}` : ''}`);
-    await sendMediaById(JEAN_COMERCIAL_NOVO, media.type, media.id, text || undefined);
+    registrarMidiaParaJean(from, name, media, text || null);
+    await tentarEntregarMidiasJean('recebimento');
     if (media.type === 'audio' && (!text || !String(text).trim()) && !consultoraByWa(from)) {
       const transcricao = await transcribeAudio(media.id);
       if (transcricao) { text = transcricao; log('Áudio transcrito de', from, ':', transcricao.slice(0, 120)); }
@@ -1184,6 +1217,11 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (NICOLE_WA && sameWa(from, NICOLE_WA)) {
     await sendText(from, 'Oi, Nicoly! Aqui é a Júlia. Recebido por aqui — o que você precisa? Se for sobre alguma vistoria, me conta que eu já ajudo ou encaminho.');
     log('Mensagem interna da Nicoly (vistoria) respondida:', (text || '').slice(0, 80));
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('pede reenvio stephan')) {
+    await sendText('554184224035', 'Oi, Stephan! Aqui é a Júlia, do pré-atendimento da Jb9. Recebi sua imagem, mas ela não abriu por aqui para eu encaminhar ao Jean. Você pode reenviar a imagem, por favor? Obrigada!');
+    await sendText(from, 'Pedi ao Stephan para reenviar a imagem. Quando chegar, fica guardada e vai para o teu Comercial Novo assim que você mandar um oi de lá (abre a janela de 24h).');
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('reenvia gabriella franciele')) {
@@ -1590,6 +1628,7 @@ function statusSummary() {
     templates: TEMPLATES,
     consultoras: CONSULTORAS.map((c) => ({ nome: c.nome, checkin_hoje: !!(state.checkins[day] || {})[c.id], planilha_checkin_hoje: planilhaRecebidaHoje(c.id, day), checkin_aguardando_planilha: !!((state.checkinPendentePlanilha || {})[day] || {})[c.id] })),
     roleta_proxima: CONSULTORAS[state.roleta.nextIndex].nome,
+    midias_pendentes_jean: (state.midiasParaJean || []).filter((r) => !r.entregueEm).map((r) => ({ nome: r.name, telefone: r.from, tipo: r.mediaType, recebida_em: r.recebidaEm, tentativas: r.tentativas, ultimo_erro: r.ultimoErro })),
     planilhas_pendentes_jean: (state.planilhasParaJean || []).filter((r) => !r.entregueEm).map((r) => ({ consultora: r.consultoraNome, arquivo: r.filename, recebida_em: r.recebidaEm, tentativas: r.tentativas, ultimo_erro: r.ultimoErro })),
     planilhas_entregues_jean: (state.planilhasParaJean || []).filter((r) => r.entregueEm).length,
     leads_total: leads.length,
