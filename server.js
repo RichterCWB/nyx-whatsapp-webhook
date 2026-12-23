@@ -45,7 +45,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-22-midia-pendente-jean';
+const JULIA_VERSAO = '2026-12-22-planilha-so-seg-sex';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -742,7 +742,13 @@ async function responderJean(from, text, extra = '') {
 // precisa encaminhar a planilha atualizada para começar a receber leads;
 // recebida, a Júlia encaminha ao Jean (Comercial Novo) e libera a roleta.
 const REGRA_PLANILHA_DESDE = '2026-12-16';
-function regraPlanilhaAtiva(day) { return day >= REGRA_PLANILHA_DESDE; }
+function regraPlanilhaAtiva(day) {
+  // Jean, 2026-12-19: planilha obrigatória só de segunda a sexta; no fim de
+  // semana o check-in libera sem Excel.
+  if (day < REGRA_PLANILHA_DESDE) return false;
+  const dow = new Date(`${day}T12:00:00-03:00`).getDay();
+  return dow >= 1 && dow <= 5;
+}
 function planilhaRecebidaHoje(consultoraId, day) {
   // Vale a enviada no dia ou no dia anterior (Jean, 15/12).
   const ontem = new Date(`${day}T12:00:00-03:00`); ontem.setDate(ontem.getDate() - 1);
