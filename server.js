@@ -1330,7 +1330,13 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia lead franciele')) {
     const lead=Object.values(state.leads).filter(l=>l.status==='em_qualificacao'||l.status==='aguardando_consultora_online').sort((a,b)=>b.createdAt.localeCompare(a.createdAt))[0];
-    if(lead){const conv=state.conversations[normalizeWa(lead.phone)];await forwardLead(lead,conv,{consultoraForcada:CONSULTORAS[0],motivo:'pedido do Jean'});await sendText(from,'Lead enviado para a Franciele.');}
+    if(lead){const conv=state.conversations[normalizeWa(lead.phone)];await forwardLead(lead,conv,{consultoraForcada:CONSULTORAS[0],motivo:'pedido do Jean'});await sendText(from,`Lead ${lead.name||''} enviado para a Franciele.`);}
+    else await sendText(from,'Nenhum lead aguardando encaminhamento.');
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia lead isabele')) {
+    const lead=Object.values(state.leads).filter(l=>l.status==='em_qualificacao'||l.status==='aguardando_consultora_online').sort((a,b)=>b.createdAt.localeCompare(a.createdAt))[0];
+    if(lead){const conv=state.conversations[normalizeWa(lead.phone)];await forwardLead(lead,conv,{consultoraForcada:CONSULTORAS[1],motivo:'pedido do Jean'});await sendText(from,`Lead ${lead.name||''} enviado para a Isabele.`);}
     else await sendText(from,'Nenhum lead aguardando encaminhamento.');
     return;
   }
