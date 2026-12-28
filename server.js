@@ -25,6 +25,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
+const zlib = require('zlib');
 const path = require('path');
 
 const PORT = process.env.PORT || 3000;
@@ -45,7 +46,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-22-julia-vendedora-48h-exemplo';
+const JULIA_VERSAO = '2026-12-28-conferencia-planilhas-checkin-jean';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -154,6 +155,7 @@ function emptyState() {
     version: 2, conversations: {}, leads: {}, processedMessageIds: [],
     roleta: { nextIndex: 0, lastAssigned: null },
     checkins: {}, checkinSent: {}, checkinReminded: {}, checkinPendentePlanilha: {}, planilhasCheckin: {}, planilhasParaJean: [],
+    ultimaConferenciaPlanilhas: {}, jeanCheckinSent: {}, jeanCheckinTentativas: {}, jeanCheckinRespondido: {},
     outbox: [], recados: [], sectorRoutings: [],
     geminiUsage: { total: { calls: 0, promptTokens: 0, outputTokens: 0 }, byDay: {} },
   };
@@ -733,7 +735,9 @@ async function responderDescoberta(conv, from, text) {
 async function responderJean(from, text, extra = '') {
   const t = norm(text || '');
   let msg;
-  if (/^(oi|ola|opa|bom dia|boa tarde|boa noite)\b/.test(t) || t.length <= 12) {
+  if (/estou on-?line/.test(t)) {
+    msg = `Check-in recebido, Jean! Janela de 24h renovada por aqui.${extra}`;
+  } else if (/^(oi|ola|opa|bom dia|boa tarde|boa noite)\b/.test(t) || t.length <= 12) {
     msg = `Oi, Jean! Recebido por aqui.${extra} O que você precisa?`;
   } else if (/\b(obrigado|valeu|perfeito|beleza|ok|certo|entendi)\b/.test(t)) {
     msg = `Combinado, Jean!${extra} Qualquer coisa me chama por aqui.`;
@@ -814,6 +818,436 @@ async function tentarEntregarPlanilhasJean(motivo) {
   } finally { entregandoPlanilhasJean = false; }
   return entregues;
 }
+
+// ---------- conferência das planilhas das consultoras (Jean, 2026-12-28) ----------
+// Ao receber o Excel do check-in, a Júlia baixa o arquivo pela Graph API,
+// lê as linhas, cruza com os leads que o servidor encaminhou para aquela
+// consultora e manda o relatório ao Jean no Comercial Novo (pendente até a
+// janela de 24h abrir, igual planilhas/mídias). Sem dependências: XLSX é
+// zip+XML (zlib nativo); CSV é texto. .xls antigo (OLE) não é lido: vira
+// erro claro no relatório, sem bloquear check-in nem o repasse ao Jean.
+async function downloadMediaBuffer(mediaId) {
+  if (!WHATSAPP_TOKEN || DRY_RUN) throw new Error('download indisponível (sem token ou DRY_RUN)');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+  const metaRes = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${mediaId}`, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }, signal: ctrl.signal });
+  if (!metaRes.ok) throw new Error(`Graph API HTTP ${metaRes.status} ao buscar a mídia`);
+  const meta = await metaRes.json();
+  if (!meta.url) throw new Error('Graph API não devolveu URL da mídia');
+  const binRes = await fetch(meta.url, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }, signal: ctrl.signal });
+  if (!binRes.ok) throw new Error(`download da mídia HTTP ${binRes.status}`);
+  const buf = Buffer.from(await binRes.arrayBuffer());
+  if (!buf.length) throw new Error('arquivo vazio');
+  if (buf.length > 10 * 1024 * 1024) throw new Error('arquivo maior que 10 MB');
+  return buf;
+  } finally { clearTimeout(timer); }
+}
+function unzipEntries(buf) {
+  // Localiza o End Of Central Directory e lê o diretório central do zip.
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65536); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('arquivo não é um zip/XLSX válido');
+  const total = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const entries = {};
+  for (let n = 0; n < total && off + 46 <= buf.length; n++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(off + 10);
+    const compSize = buf.readUInt32LE(off + 20);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.toString('utf8', off + 46, off + 46 + nameLen);
+    if (localOff + 30 <= buf.length && buf.readUInt32LE(localOff) === 0x04034b50) {
+      const lNameLen = buf.readUInt16LE(localOff + 26);
+      const lExtraLen = buf.readUInt16LE(localOff + 28);
+      const dataStart = localOff + 30 + lNameLen + lExtraLen;
+      const comp = buf.subarray(dataStart, dataStart + compSize);
+      try {
+        entries[name] = method === 8 ? zlib.inflateRawSync(comp) : Buffer.from(comp);
+      } catch (e) { throw new Error(`falha ao descompactar ${name}: ${e.message}`); }
+    }
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+function xmlUnescape(t) {
+  return String(t || '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'").replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&amp;/g, '&');
+}
+function colIndex(letters) {
+  let n = 0;
+  for (const ch of letters) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n - 1;
+}
+function parseXlsxBuffer(buf) {
+  const entries = unzipEntries(buf);
+  const shared = [];
+  if (entries['xl/sharedStrings.xml']) {
+    const xml = entries['xl/sharedStrings.xml'].toString('utf8');
+    for (const m of xml.matchAll(/<si>([\s\S]*?)<\/si>/g)) {
+      shared.push([...m[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((x) => xmlUnescape(x[1])).join(''));
+    }
+  }
+  const sheetNames = [];
+  if (entries['xl/workbook.xml']) {
+    const wb = entries['xl/workbook.xml'].toString('utf8');
+    for (const m of wb.matchAll(/<sheet[^>]*\bname="([^"]*)"/g)) sheetNames.push(xmlUnescape(m[1]));
+  }
+  const sheetFiles = Object.keys(entries)
+    .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k))
+    .sort((a, b) => Number(a.match(/sheet(\d+)/)[1]) - Number(b.match(/sheet(\d+)/)[1]));
+  if (!sheetFiles.length) throw new Error('XLSX sem abas legíveis');
+  return sheetFiles.map((file, idx) => {
+    const xml = entries[file].toString('utf8');
+    const rows = [];
+    for (const rowM of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
+      const cells = [];
+      for (const cM of rowM[1].matchAll(/<c\s+([^>]*)>([\s\S]*?)<\/c>|<c\s+([^>]*)\/>/g)) {
+        const attrs = cM[1] || cM[3] || '';
+        const inner = cM[2] || '';
+        const ref = (attrs.match(/\br="([A-Z]+)\d+"/) || [])[1];
+        const type = (attrs.match(/\bt="([^"]+)"/) || [])[1] || 'n';
+        let val = '';
+        if (type === 'inlineStr') {
+          val = [...inner.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((x) => xmlUnescape(x[1])).join('');
+        } else {
+          const v = (inner.match(/<v>([\s\S]*?)<\/v>/) || [])[1];
+          if (v !== undefined) val = type === 's' ? (shared[Number(v)] ?? '') : xmlUnescape(v);
+        }
+        const ci = ref ? colIndex(ref) : cells.length;
+        cells[ci] = String(val ?? '').trim();
+      }
+      rows.push(cells.map((c) => c ?? ''));
+    }
+    return { nome: sheetNames[idx] || `aba ${idx + 1}`, rows };
+  });
+}
+function parseCsvText(text) {
+  const clean = String(text || '').replace(/^\uFEFF/, '');
+  const firstLine = clean.split(/\r?\n/)[0] || '';
+  const counts = [';', ',', '\t'].map((d) => [d, firstLine.split(d).length]);
+  counts.sort((a, b) => b[1] - a[1]);
+  const delim = counts[0][1] > 1 ? counts[0][0] : ';';
+  const rows = [];
+  let row = [], cell = '', inQuotes = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"' && clean[i + 1] === '"') { cell += '"'; i++; }
+      else if (ch === '"') inQuotes = false;
+      else cell += ch;
+    } else if (ch === '"') inQuotes = true;
+    else if (ch === delim) { row.push(cell.trim()); cell = ''; }
+    else if (ch === '\n') { row.push(cell.trim()); rows.push(row); row = []; cell = ''; }
+    else if (ch !== '\r') cell += ch;
+  }
+  if (cell !== '' || row.length) { row.push(cell.trim()); rows.push(row); }
+  return [{ nome: 'csv', rows }];
+}
+function parsePlanilhaBuffer(buf, filename) {
+  const nome = String(filename || '').toLowerCase();
+  if (buf.length >= 4 && buf.readUInt32LE(0) === 0xe011cfd0) {
+    throw new Error('formato .xls antigo não é lido pela Júlia; pedir para salvar como .xlsx ou .csv');
+  }
+  if (/\.csv$/.test(nome)) {
+    let text = buf.toString('utf8');
+    if ((text.match(/\uFFFD/g) || []).length > 3) text = buf.toString('latin1');
+    return parseCsvText(text);
+  }
+  if (/\.(xlsx|xlsm)$/.test(nome) || (buf[0] === 0x50 && buf[1] === 0x4b)) return parseXlsxBuffer(buf);
+  if (/\.xls$/.test(nome)) throw new Error('formato .xls antigo não é lido pela Júlia; pedir para salvar como .xlsx ou .csv');
+  // Sem extensão reconhecida: tenta zip (xlsx) e depois texto (csv).
+  try { return parseXlsxBuffer(buf); } catch (_) { return parseCsvText(buf.toString('utf8')); }
+}
+const PLANILHA_CAMPOS = {
+  nome: /^(nome|cliente|lead|contato|nome do cliente|nome completo)$/,
+  telefone: /(telefone|whatsapp|celular|fone|contato.*(tel|whats)|^tel$|^whats$)/,
+  imovel: /(imovel|codigo|referencia|ref\b|anuncio)/,
+  prazo: /(prazo|mudanca|quando|data.*mud|previsao)/,
+  teto: /(teto|orcamento|valor max|maximo|faixa|budget|aluguel max)/,
+  garantia: /(garantia|caucao|seguro|fiador)/,
+  status: /(status|etapa|fase|situacao|andamento)/,
+  followup: /(follow|proximo contato|retorno|observa|obs\b|anotac|historico|ultimo contato)/,
+  data: /^(data|data.*(entrada|recebimento|lead)|recebido em|chegou em)$/,
+};
+function detectarCabecalho(rows) {
+  let best = null;
+  const limite = Math.min(rows.length, 15);
+  for (let r = 0; r < limite; r++) {
+    const mapa = {};
+    (rows[r] || []).forEach((cel, ci) => {
+      const h = norm(cel).trim().replace(/\s+/g, ' ');
+      if (!h) return;
+      for (const [campo, re] of Object.entries(PLANILHA_CAMPOS)) {
+        if (mapa[campo] === undefined && re.test(h)) { mapa[campo] = ci; break; }
+      }
+    });
+    const score = Object.keys(mapa).length + ((mapa.nome !== undefined || mapa.telefone !== undefined) ? 2 : 0);
+    if ((mapa.nome !== undefined || mapa.telefone !== undefined) && (!best || score > best.score)) {
+      best = { linha: r, mapa, score };
+    }
+  }
+  return best;
+}
+function extrairLinhasPlanilha(sheets) {
+  const linhas = [];
+  const colunas = new Set();
+  let cabecalhoReconhecido = false;
+  for (const sheet of sheets) {
+    const cab = detectarCabecalho(sheet.rows);
+    if (!cab) continue;
+    cabecalhoReconhecido = true;
+    Object.keys(cab.mapa).forEach((c) => colunas.add(c));
+    for (let r = cab.linha + 1; r < sheet.rows.length; r++) {
+      const cells = sheet.rows[r] || [];
+      const get = (campo) => (cab.mapa[campo] !== undefined ? String(cells[cab.mapa[campo]] ?? '').trim() : '');
+      const nome = get('nome');
+      const telefone = get('telefone');
+      if (!nome && !telefone) continue;
+      if (/^(total|subtotal|nome|cliente)$/i.test(norm(nome)) && !telefone) continue;
+      linhas.push({
+        aba: sheet.nome, nome, telefone,
+        imovel: get('imovel'), prazo: get('prazo'), teto: get('teto'),
+        garantia: get('garantia'), status: get('status'), followup: get('followup'),
+        colunas: cab.mapa,
+      });
+    }
+  }
+  return { linhas, colunas: [...colunas], cabecalhoReconhecido };
+}
+function nomeChave(nome) {
+  return norm(nome).replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function leadEsperadoPlanilha(lead, consultoraId, cutoffISO) {
+  if (!lead || lead.consultora !== consultoraId || !lead.assignedAt) return false;
+  if (cutoffISO && lead.assignedAt > cutoffISO) return false;
+  const phone = lead.phone || '';
+  if (isPortalRelay(phone)) return false;
+  const internos = [JEAN_PESSOAL, JEAN_COMERCIAL_NOVO, ...CONSULTORAS.map((c) => c.wa),
+    ...Object.values(SETORES).map((x) => x.wa), ...(NICOLE_WA ? [NICOLE_WA] : [])];
+  if (internos.some((n) => sameWa(n, phone))) return false;
+  if (nomeChave(lead.name) === 'jean michel richter') return false;
+  return hasLeadData(lead);
+}
+function campoVazio(v) {
+  const t = norm(v).trim();
+  return !t || ['-', '--', 'n/a', 'na', 'nao informado', 'sem informacao', 'a definir', '?'].includes(t);
+}
+function conferirPlanilha(consultora, parsed, leads, cutoffISO) {
+  const { linhas, colunas, cabecalhoReconhecido } = extrairLinhasPlanilha(parsed);
+  if (!cabecalhoReconhecido) throw new Error('não reconheci o cabeçalho da planilha (precisa ter coluna de nome ou telefone)');
+  const esperados = (leads || []).filter((l) => leadEsperadoPlanilha(l, consultora.id, cutoffISO))
+    .sort((a, b) => String(a.assignedAt).localeCompare(String(b.assignedAt)));
+  const porTelefone = new Map();
+  const porNome = new Map();
+  linhas.forEach((linha, i) => {
+    const tel = normalizeWa(linha.telefone);
+    if (tel && tel.replace(/\D/g, '').length >= 10) {
+      if (!porTelefone.has(tel)) porTelefone.set(tel, []);
+      porTelefone.get(tel).push(i);
+    }
+    const nk = nomeChave(linha.nome);
+    if (nk.length >= 4) {
+      if (!porNome.has(nk)) porNome.set(nk, []);
+      porNome.get(nk).push(i);
+    }
+  });
+  const encontrados = [];
+  const faltantes = [];
+  const linhasUsadas = new Map(); // indice -> lead
+  for (const lead of esperados) {
+    let idxs = porTelefone.get(normalizeWa(lead.phone)) || [];
+    if (!idxs.length && nomeChave(lead.name).length >= 4) idxs = porNome.get(nomeChave(lead.name)) || [];
+    if (idxs.length) {
+      encontrados.push({ lead, linha: linhas[idxs[0]], duplicadoNaPlanilha: idxs.length > 1 });
+      idxs.forEach((i) => linhasUsadas.set(i, lead));
+    } else {
+      faltantes.push({
+        nome: lead.name || 'sem nome',
+        imovel: lead.data?.imovel || null,
+        encaminhadoEm: lead.assignedAt,
+      });
+    }
+  }
+  // Duplicados na planilha: mesmo telefone (ou mesmo nome sem telefone) repetido.
+  const chavesVistas = new Map();
+  let duplicados = 0;
+  const duplicadosExemplos = [];
+  for (const linha of linhas) {
+    const tel = normalizeWa(linha.telefone);
+    const chave = tel && tel.replace(/\D/g, '').length >= 10 ? `tel:${tel}` : `nome:${nomeChave(linha.nome)}`;
+    if (chave === 'nome:') continue;
+    if (chavesVistas.has(chave)) {
+      duplicados++;
+      if (duplicadosExemplos.length < 5) duplicadosExemplos.push(linha.nome || 'sem nome');
+    } else chavesVistas.set(chave, linha);
+  }
+  const camposQualif = ['prazo', 'teto', 'garantia', 'followup'];
+  const semCampo = {};
+  const colunasFaltantes = [];
+  for (const campo of camposQualif) {
+    if (!colunas.includes(campo)) { colunasFaltantes.push(campo); semCampo[campo] = null; }
+    else semCampo[campo] = encontrados.filter((e) => campoVazio(e.linha[campo])).length;
+  }
+  return {
+    consultora: consultora.nome,
+    totalEsperado: esperados.length,
+    totalLinhas: linhas.length,
+    encontrados: encontrados.length,
+    faltantesTotal: faltantes.length,
+    faltantes: faltantes.slice(0, 15),
+    duplicados,
+    duplicadosExemplos,
+    semCampo,
+    colunasFaltantes,
+    colunasDetectadas: colunas,
+  };
+}
+function dataCurtaSP(iso) {
+  if (!iso) return '';
+  return new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' }).format(new Date(iso));
+}
+function formatarRelatorioPlanilha(consultoraNome, registro, conf) {
+  const cab = `Conferência da planilha — ${consultoraNome} (${dataCurtaSP(registro.recebidaEm)} ${horaSP(new Date(registro.recebidaEm))}, ${registro.filename})`;
+  if (!conf || conf.erro) {
+    return `${cab}\nNão consegui conferir o conteúdo: ${conf?.erro || 'erro desconhecido'}. O arquivo foi repassado normalmente e o check-in não foi bloqueado.`;
+  }
+  const rotulo = { prazo: 'prazo', teto: 'teto', garantia: 'garantia', followup: 'follow-up/observações' };
+  const linhas = [
+    cab,
+    `Leads encaminhados para ela no servidor: ${conf.totalEsperado} · linhas úteis na planilha: ${conf.totalLinhas} · encontrados: ${conf.encontrados} · faltando: ${conf.faltantesTotal}`,
+  ];
+  if (conf.faltantes.length) {
+    linhas.push('Faltando na planilha:');
+    for (const f of conf.faltantes) {
+      linhas.push(`- ${f.nome}${f.imovel ? ` (${f.imovel})` : ''}, encaminhado em ${dataCurtaSP(f.encaminhadoEm)}`);
+    }
+    if (conf.faltantesTotal > conf.faltantes.length) linhas.push(`- e mais ${conf.faltantesTotal - conf.faltantes.length} (lista cortada)`);
+  }
+  if (conf.duplicados) linhas.push(`Duplicados na planilha: ${conf.duplicados}${conf.duplicadosExemplos.length ? ` (ex.: ${conf.duplicadosExemplos.join(', ')})` : ''}`);
+  const qualif = [];
+  for (const campo of ['prazo', 'teto', 'garantia', 'followup']) {
+    if (conf.semCampo[campo] === null) qualif.push(`sem coluna de ${rotulo[campo]}`);
+    else if (conf.semCampo[campo] > 0) qualif.push(`${conf.semCampo[campo]} sem ${rotulo[campo]}`);
+  }
+  linhas.push(qualif.length
+    ? `Qualificação na planilha (entre os encontrados): ${qualif.join('; ')}.`
+    : 'Qualificação na planilha: prazo, teto, garantia e follow-up preenchidos nos encontrados.');
+  return linhas.join('\n');
+}
+let entregandoRelatoriosPlanilha = false;
+async function tentarEntregarRelatoriosPlanilha(motivo) {
+  if (entregandoRelatoriosPlanilha) return 0;
+  const pendentes = (state.planilhasParaJean || []).filter((r) => r.conferencia && !r.conferencia.relatorioEntregueEm);
+  if (!pendentes.length) return 0;
+  entregandoRelatoriosPlanilha = true;
+  let entregues = 0;
+  try {
+    for (const r of pendentes) {
+      r.conferencia.relatorioTentativas = (r.conferencia.relatorioTentativas || 0) + 1;
+      const envio = await sendText(JEAN_COMERCIAL_NOVO, r.conferencia.relatorioTexto);
+      if (envio?.ok) {
+        r.conferencia.relatorioEntregueEm = new Date().toISOString();
+        r.conferencia.relatorioErro = null;
+        entregues++;
+        log('Relatório de planilha entregue ao Jean:', r.consultoraNome, `(${motivo})`);
+      } else {
+        r.conferencia.relatorioErro = envio?.data?.error
+          ? `${envio.data.error.code || ''} ${envio.data.error.message || ''}`.trim().slice(0, 200)
+          : (envio?.reason || 'falha no envio');
+        log('Relatório de planilha pendente p/ Jean:', r.consultoraNome, '-', r.conferencia.relatorioErro);
+      }
+      saveStateSoon();
+    }
+  } finally { entregandoRelatoriosPlanilha = false; }
+  return entregues;
+}
+async function processarConferenciaPlanilha(registro) {
+  const consultora = consultoraById(registro.consultoraId) || { id: registro.consultoraId, nome: registro.consultoraNome };
+  let conf;
+  try {
+    const buf = await downloadMediaBuffer(registro.mediaId);
+    const parsed = parsePlanilhaBuffer(buf, registro.filename);
+    conf = conferirPlanilha(consultora, parsed, Object.values(state.leads), registro.recebidaEm);
+  } catch (e) {
+    conf = { consultora: consultora.nome, erro: String(e.message || e).slice(0, 300) };
+    log('Conferência de planilha falhou:', consultora.nome, '-', conf.erro);
+  }
+  registro.conferencia = {
+    ...conf,
+    conferidaEm: new Date().toISOString(),
+    relatorioTexto: formatarRelatorioPlanilha(consultora.nome, registro, conf),
+    relatorioEntregueEm: null,
+    relatorioTentativas: 0,
+    relatorioErro: null,
+  };
+  state.ultimaConferenciaPlanilhas = state.ultimaConferenciaPlanilhas || {};
+  state.ultimaConferenciaPlanilhas[registro.consultoraId] = {
+    consultora: consultora.nome,
+    arquivo: registro.filename,
+    recebidaEm: registro.recebidaEm,
+    conferidaEm: registro.conferencia.conferidaEm,
+    erro: conf.erro || null,
+    totalEsperado: conf.totalEsperado ?? null,
+    totalLinhas: conf.totalLinhas ?? null,
+    encontrados: conf.encontrados ?? null,
+    faltantesTotal: conf.faltantesTotal ?? null,
+    faltantes: conf.faltantes || [],
+    duplicados: conf.duplicados ?? null,
+    semCampo: conf.semCampo || null,
+    colunasFaltantes: conf.colunasFaltantes || [],
+    relatorioEntregueEm: null,
+  };
+  saveStateSoon();
+  await tentarEntregarRelatoriosPlanilha('conferência');
+  if (registro.conferencia.relatorioEntregueEm) {
+    state.ultimaConferenciaPlanilhas[registro.consultoraId].relatorioEntregueEm = registro.conferencia.relatorioEntregueEm;
+    saveStateSoon();
+  }
+  return registro.conferencia;
+}
+async function reconferirUltimasPlanilhas() {
+  const resultados = [];
+  for (const consultora of CONSULTORAS) {
+    const registro = [...(state.planilhasParaJean || [])].reverse().find((r) => r.consultoraId === consultora.id);
+    if (!registro) { resultados.push({ consultora: consultora.nome, semPlanilha: true }); continue; }
+    const conf = await processarConferenciaPlanilha(registro);
+    resultados.push({ consultora: consultora.nome, conf, registro });
+  }
+  return resultados;
+}
+// Check-in diário do Jean no Comercial Novo (Jean, 2026-12-28): mesmo
+// template aprovado das consultoras (botão "Oi, estou online"), todo dia
+// às 9h, para ele tocar e manter aberta a janela de 24h de entrega de
+// planilhas/relatórios/mídias. Idempotente por dia.
+async function enviarCheckinJean(motivo) {
+  const day = spParts().date;
+  state.jeanCheckinSent = state.jeanCheckinSent || {};
+  state.jeanCheckinTentativas = state.jeanCheckinTentativas || {};
+  if (state.jeanCheckinSent[day]) return false;
+  if ((state.jeanCheckinTentativas[day] || 0) >= 3) return false;
+  state.jeanCheckinTentativas[day] = (state.jeanCheckinTentativas[day] || 0) + 1;
+  state.jeanCheckinSent[day] = new Date().toISOString(); // marca antes: sem duplicar em restart/retry
+  saveStateSoon();
+  const envio = await sendTemplate(JEAN_COMERCIAL_NOVO, TEMPLATES.checkin, ['Jean']);
+  if (!envio?.ok) {
+    delete state.jeanCheckinSent[day]; // permite nova tentativa (até 3/dia)
+    saveStateSoon();
+    log('Check-in do Jean falhou:', envio?.reason || envio?.data?.error?.message || 'erro');
+    return false;
+  }
+  log('Check-in do Jean enviado ao Comercial Novo:', motivo);
+  return true;
+}
+
 // Mídia p/ Jean (2026-12-22, caso Stephan Garcia): igual às planilhas, a
 // janela de 24h do Comercial Novo pode estar fechada e a imagem se perdia
 // sem registro. Agora fica pendente no estado e reenvia quando o Jean
@@ -1116,6 +1550,9 @@ async function handleConsultoraMessage(consultora, text, media = null) {
     saveStateSoon();
     const registroPlanilha = registrarPlanilhaParaJean(consultora, media);
     await tentarEntregarPlanilhasJean('recebimento');
+    // Conferência do conteúdo (Jean, 2026-12-28): nunca bloqueia o check-in.
+    try { await processarConferenciaPlanilha(registroPlanilha); }
+    catch (e) { log('Conferência de planilha erro inesperado:', consultora.nome, e.message); }
     const entregueAoJean = !!registroPlanilha.entregueEm;
     if (regraPlanilhaAtiva(day) && (pendentePlanilha || !((state.checkins[day] || {})[consultora.id]))) {
       await completarCheckin(consultora);
@@ -1193,11 +1630,23 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (!JULIA_ENABLED) { log('Júlia desligada (JULIA_ENABLED=false), só registrando:', from); return; }
   if (isPortalRelay(from)) { log('Número relay de portal ignorado (não é o cliente):', from, type || ''); return; }
   if (sameWa(from, JEAN_COMERCIAL_NOVO)) {
-    // Mensagem do Jean abre a janela de 24h: entrega planilhas pendentes
-    // e responde de forma humana e breve (nunca qualificação de lead).
+    // Mensagem do Jean abre a janela de 24h: entrega planilhas, relatórios
+    // de conferência e mídias pendentes; responde breve (nunca qualificação).
+    state.jeanCheckinRespondido = state.jeanCheckinRespondido || {};
+    state.jeanCheckinRespondido[spParts().date] = new Date().toISOString();
+    saveStateSoon();
+    if (norm(text).includes('confere planilhas')) {
+      const resultados = await reconferirUltimasPlanilhas();
+      const resumo = resultados.map((r) => r.semPlanilha
+        ? `${r.consultora}: nenhuma planilha guardada`
+        : `${r.consultora}: ${r.conf.erro ? 'erro — ' + r.conf.erro : `${r.conf.encontrados}/${r.conf.totalEsperado} encontrados, ${r.conf.faltantesTotal} faltando`}`).join('; ');
+      await responderJean(from, 'confere planilhas', ` Conferência refeita (${resumo}). Relatório completo logo acima.`);
+      return;
+    }
     const entregues = await tentarEntregarPlanilhasJean('janela aberta pelo Jean');
+    const relatorios = await tentarEntregarRelatoriosPlanilha('janela aberta pelo Jean');
     const midiasEntregues = await tentarEntregarMidiasJean('janela aberta pelo Jean');
-    const extras = [entregues ? `${entregues} planilha(s)` : null, midiasEntregues ? `${midiasEntregues} mídia(s)` : null].filter(Boolean).join(' e ');
+    const extras = [entregues ? `${entregues} planilha(s)` : null, relatorios ? `${relatorios} relatório(s) de planilha` : null, midiasEntregues ? `${midiasEntregues} mídia(s)` : null].filter(Boolean).join(' e ');
     await responderJean(from, text || '', extras ? ` Te mandei ${extras} que estava(m) pendente(s).` : '');
     return;
   }
@@ -1230,6 +1679,15 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (NICOLE_WA && sameWa(from, NICOLE_WA)) {
     await sendText(from, 'Oi, Nicoly! Aqui é a Júlia. Recebido por aqui — o que você precisa? Se for sobre alguma vistoria, me conta que eu já ajudo ou encaminho.');
     log('Mensagem interna da Nicoly (vistoria) respondida:', (text || '').slice(0, 80));
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('confere planilhas')) {
+    const resultados = await reconferirUltimasPlanilhas();
+    const resumo = resultados.map((r) => r.semPlanilha
+      ? `${r.consultora}: nenhuma planilha guardada`
+      : `${r.consultora}: ${r.conf.erro ? 'erro — ' + r.conf.erro : `${r.conf.encontrados}/${r.conf.totalEsperado} encontrados, ${r.conf.faltantesTotal} faltando`}`).join('; ');
+    const pendentes = resultados.filter((r) => !r.semPlanilha && !r.conf.relatorioEntregueEm).length;
+    await sendText(from, `Conferência das últimas planilhas refeita: ${resumo}.${pendentes ? ' O relatório completo vai para o teu Comercial Novo assim que você mandar um oi de lá (janela de 24h).' : ' Relatório completo entregue no teu Comercial Novo.'}`);
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('pede reenvio stephan')) {
@@ -1309,7 +1767,8 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('pede checkin')) {
     for (const c of CONSULTORAS) await sendTemplate(c.wa, TEMPLATES.checkin, [c.nome]);
-    await sendText(from, 'Check-in pedido para Franciele e Isabele.');
+    const jeanEnviado = await enviarCheckinJean('pede checkin');
+    await sendText(from, `Check-in pedido para Franciele e Isabele${jeanEnviado ? ' e para você no Comercial Novo (toca em "Oi, estou online" para renovar a janela de 24h)' : ' (o seu de hoje já tinha sido enviado ao Comercial Novo)'}.`);
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia mariana franciele')) {
@@ -1539,6 +1998,9 @@ async function tick(now = new Date()) {
   if (!JULIA_ENABLED) return;
   const { date, hour, minute, weekday } = spParts(now);
   const diaUtil = !['Sat', 'Sun'].includes(weekday);
+  // Check-in do Jean no Comercial Novo: todo dia às 9h (inclusive fim de
+  // semana), para manter a janela de 24h de entregas sempre aberta.
+  if (hour === 9 && minute < 15) await enviarCheckinJean('diário 9h');
   // check-in 9h / lembrete 9h15 (dias úteis)
   if (diaUtil && hour === 9 && minute < 15 && state.checkinSent[date] !== true) {
     state.checkinSent[date] = true; saveStateSoon();
@@ -1650,6 +2112,14 @@ function statusSummary() {
     midias_pendentes_jean: (state.midiasParaJean || []).filter((r) => !r.entregueEm).map((r) => ({ nome: r.name, telefone: r.from, tipo: r.mediaType, recebida_em: r.recebidaEm, tentativas: r.tentativas, ultimo_erro: r.ultimoErro })),
     planilhas_pendentes_jean: (state.planilhasParaJean || []).filter((r) => !r.entregueEm).map((r) => ({ consultora: r.consultoraNome, arquivo: r.filename, recebida_em: r.recebidaEm, tentativas: r.tentativas, ultimo_erro: r.ultimoErro })),
     planilhas_entregues_jean: (state.planilhasParaJean || []).filter((r) => r.entregueEm).length,
+    conferencia_planilhas: state.ultimaConferenciaPlanilhas || {},
+    relatorios_planilha_pendentes: (state.planilhasParaJean || []).filter((r) => r.conferencia && !r.conferencia.relatorioEntregueEm).length,
+    jean_checkin: {
+      enviado_hoje: !!(state.jeanCheckinSent || {})[day],
+      ultimo_envio: Object.values(state.jeanCheckinSent || {}).sort().pop() || null,
+      respondido_hoje: !!(state.jeanCheckinRespondido || {})[day],
+      ultima_resposta: Object.values(state.jeanCheckinRespondido || {}).sort().pop() || null,
+    },
     leads_total: leads.length,
     leads_detalhe: leads.map(l=>{
       const conv = state.conversations[normalizeWa(l.phone)] || {};
@@ -1830,4 +2300,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, applyAiData, juliaSystemPrompt, isPortalRelay, hasLeadData, displayWa, _state: () => state };
+module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, applyAiData, juliaSystemPrompt, isPortalRelay, hasLeadData, displayWa, parsePlanilhaBuffer, parseCsvText, conferirPlanilha, formatarRelatorioPlanilha, enviarCheckinJean, _state: () => state };
