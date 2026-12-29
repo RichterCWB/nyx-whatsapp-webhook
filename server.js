@@ -1393,9 +1393,13 @@ async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'rol
   // Aviso curto à consultora (modelo utilidade + botão OK abre janela 24h;
   // detalhes completos vão em texto livre depois do OK dela)
   await sendTemplate(consultora.wa, TEMPLATES.novo_lead_consultora,
-    [consultora.nome, lead.name || 'cliente', lead.data.imovel || (lead.data.tipo === 'captacao' ? 'captação de imóvel' : 'imóvel de interesse')]);
+    [consultora.nome, lead.name || 'cliente', lead.data.indicacaoPortal ? 'indicação do portal' : lead.data.imovel || (lead.data.tipo === 'captacao' ? 'captação de imóvel' : 'imóvel de interesse')]);
+  if (lead.data.indicacaoPortal) {
+    await sendText(consultora.wa, `INDICAÇÃO DO PORTAL (não é lead de imóvel clicado — match de características, pode chamar direto):\nNome: ${lead.name || 'não informado'}\nTelefone: +${displayWa(lead.phone)} (https://wa.me/${displayWa(lead.phone)})${lead.data.email ? `\nE-mail: ${lead.data.email}` : ''}${lead.data.procura ? `\nProcura: ${lead.data.procura}` : ''}${lead.data.valor ? `\nValor aproximado: R$ ${Number(lead.data.valor).toLocaleString('pt-BR')}` : ''}`);
+  }
   // Aviso ao Jean no Comercial Novo: só quem + hora
   await sendText(JEAN_COMERCIAL_NOVO, `Lead encaminhado para ${consultora.nome} às ${horaSP()}.`);
+  if (lead.data.indicacaoPortal) { log('Indicação do portal encaminhada:', lead.id, '->', consultora.nome); return consultora; }
   const { hour } = spParts();
   const foraHorario = hour >= EVENING_CUTOFF_HOUR || hour < 9;
   const sequencia = lead.data.tipo === 'captacao' ? 'avaliar seu imóvel e combinar os próximos passos' : 'dar sequência e agendar a visita';
@@ -2215,6 +2219,38 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && (url.pathname === '/privacy' || url.pathname === '/politica-de-privacidade')) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Política de Privacidade — Jb9 Imóveis</title></head><body style="font-family:system-ui,Arial,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#222"><h1>Política de Privacidade — Jb9 Imóveis</h1><p>Última atualização: 11 de dezembro de 2026.</p><p>A Jb9 Imóveis Ltda respeita a sua privacidade e trata dados pessoais conforme a Lei Geral de Proteção de Dados (Lei nº 13.709/2018 — LGPD).</p><h2>Dados que coletamos</h2><p>Quando você entra em contato conosco, inclusive pelo WhatsApp, podemos coletar nome, número de telefone, e-mail e o conteúdo das mensagens trocadas, além de informações sobre o imóvel de seu interesse.</p><h2>Como usamos os dados</h2><p>Usamos esses dados para atender você, responder dúvidas, apresentar imóveis, agendar visitas, encaminhar seu contato ao corretor responsável e cumprir obrigações legais e contratuais. Não vendemos seus dados pessoais.</p><h2>Compartilhamento</h2><p>Podemos compartilhar dados apenas com corretores e setores da Jb9 Imóveis envolvidos no seu atendimento, com prestadores necessários à operação dos nossos canais de comunicação (como a Meta/WhatsApp) e quando exigido por lei ou autoridade competente.</p><h2>Seus direitos</h2><p>Você pode solicitar confirmação, acesso, correção, anonimização, bloqueio ou eliminação dos seus dados pessoais, bem como revogar consentimentos, pelo e-mail contato@jb9.com.br.</p><h2>Segurança e retenção</h2><p>Adotamos medidas razoáveis de segurança e mantemos os dados apenas pelo tempo necessário ao atendimento e ao cumprimento de obrigações legais.</p><h2>Contato</h2><p>Jb9 Imóveis Ltda — contato@jb9.com.br</p></body></html>`);
+    return;
+  }
+
+  // Indicação de portal (Jean, 28/12): não é lead de fato, é match de
+  // características distribuído às imobiliárias. Vai direto para a roleta,
+  // sinalizado como indicação, e a consultora chama direto — a Júlia NÃO
+  // chama o cliente (não houve imóvel clicado nem link direto).
+  if (req.method === 'POST' && url.pathname === '/indicacao-portal') {
+    if (!process.env.ADMIN_KEY || req.headers['x-admin-key'] !== process.env.ADMIN_KEY) { res.writeHead(403); res.end('Forbidden'); return; }
+    const chunks=[]; req.on('data',c=>chunks.push(c));
+    req.on('end', async () => {
+      try {
+        const b=JSON.parse(Buffer.concat(chunks).toString()||'{}');
+        const phone=normalizeWa(String(b.telefone||''));
+        if(!phone){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,erro:'telefone'}));return;}
+        const existing=Object.values(state.leads).find(l=>sameWa(l.phone,phone)||(b.email&&String(l.data.email||'').toLowerCase()===String(b.email).toLowerCase()));
+        if(existing){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,duplicado:true,lead:existing.id,consultora:existing.consultora}));return;}
+        const lead=newLead(phone,b.nome||null,{indicacaoPortal:true,procura:b.procura||null,valor:b.valor||null,email:b.email||null,tipo:b.tipo||'locacao'},b.origem||'indicacao-portal');
+        lead.followups=lead.followups.map(f=>({...f,cancelled:true}));
+        const consultora=pickConsultora();
+        if(!consultora){
+          lead.status='aguardando_consultora_online'; saveStateSoon();
+          res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,lead:lead.id,aguardando_consultora_online:true}));return;
+        }
+        lead.consultora=consultora.id; lead.assignedAt=new Date().toISOString(); lead.status='encaminhado';
+        saveStateSoon();
+        await sendTemplate(consultora.wa,TEMPLATES.novo_lead_consultora,[consultora.nome,lead.name||'cliente','indicação do portal']);
+        await sendText(consultora.wa,`INDICAÇÃO DO PORTAL (não é lead de imóvel clicado — match de características, pode chamar direto):\nNome: ${lead.name||'não informado'}\nTelefone: +${displayWa(phone)} (https://wa.me/${displayWa(phone)})${b.email?`\nE-mail: ${b.email}`:''}${b.procura?`\nProcura: ${b.procura}`:''}${b.valor?`\nValor aproximado: R$ ${Number(b.valor).toLocaleString('pt-BR')}`:''}\nOrigem: ${b.origem||'indicação de portal'}`);
+        await sendText(JEAN_COMERCIAL_NOVO,`Indicação do portal encaminhada para ${consultora.nome} às ${horaSP()}.`);
+        res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true,lead:lead.id,consultora:consultora.nome}));
+      } catch(e){res.writeHead(500,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,erro:e.message}));}
+    });
     return;
   }
 
