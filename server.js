@@ -46,7 +46,7 @@ const GEMINI_API_BASE = (process.env.GEMINI_API_BASE || 'https://generativelangu
 const GEMINI_PRICE_IN_USD_PER_M = Number(process.env.GEMINI_PRICE_IN_USD_PER_M || 0.30);
 const GEMINI_PRICE_OUT_USD_PER_M = Number(process.env.GEMINI_PRICE_OUT_USD_PER_M || 2.50);
 const USD_BRL = Number(process.env.USD_BRL || 5.40);
-const JULIA_VERSAO = '2026-12-28-conferencia-planilhas-checkin-jean';
+const JULIA_VERSAO = '2026-12-29-transferencia-manual-lead';
 // Silêncio na qualificação (regra do Jean, 2026-12-13): cliente demorou a
 // responder -> encaminha com o que já foi coletado, sem fechar a conversa.
 const QUALIF_STALL_MIN = Number(process.env.QUALIF_STALL_MIN || 10);
@@ -120,7 +120,7 @@ async function linkImovel(b){
   }catch(e){ log('Erro resolvendo link direto', m[1], e.message); }
   return ref;
 }
-function displayWa(wa){const d=String(wa||'').replace(/\D/g,'');const m=d.match(/^55(\d{2})(\d{8})$/);return m?`55${m[1]}9${m[2]}`:d;}
+function displayWa(wa){const d=String(wa||'').replace(/\D/g,'');if(/^55\d{2}9\d{8}$/.test(d))return d;const m=d.match(/^55(\d{2})(\d{8})$/);return m?`55${m[1]}9${m[2]}`:d;}
 // Números relay/máscara do Grupo OLX (Zap/VivaReal/OLX): quem manda é o portal,
 // não o cliente (ex.: 551147505953/952, cliques da akemi_tassy em 13/12 21h11/21h12).
 // O telefone real do cliente vem pelo e-mail do portal (/lead-email). Nunca
@@ -1410,6 +1410,70 @@ async function forwardLead(lead, conv, { consultoraForcada = null, motivo = 'rol
   return consultora;
 }
 
+// ---------- transferência manual de lead (Jean, 2026-12-29) ----------
+// Gatilho só do Jean pessoal: "passa lead <telefone> <consultora>" ou
+// "passa <nome> <consultora>" (ex.: "passa eduarda isabele"). Transfere o
+// dono no estado, reseta o SLA, registra a reatribuição, avisa a nova
+// consultora (template + urgência + resumo), manda a anterior parar
+// (stand down) e avisa a cliente sem prometer horário. Idempotente: se o
+// lead já estiver com a consultora destino, não reenvia nada.
+function parseTransferCommand(text) {
+  const t = norm(text).trim().replace(/\s+/g, ' ');
+  const destinoDe = (s) => /^(isabele|isa)$/.test(s) ? 'isabele' : /^(franciele|fran)$/.test(s) ? 'franciele' : null;
+  let m = t.match(/^passa (?:lead )?(\+?[\d\s()-]{8,20}) (isabele|isa|franciele|fran)$/);
+  if (m) return { phone: m[1].replace(/\D/g, ''), destinoId: destinoDe(m[2]) };
+  m = t.match(/^passa ([a-z][a-z ]*?) (?:pra |para )?(isabele|isa|franciele|fran)$/);
+  if (m && !['lead', 'o lead', 'a lead'].includes(m[1].trim())) return { nome: m[1].trim(), destinoId: destinoDe(m[2]) };
+  return null;
+}
+function findLeadForTransfer(cmd) {
+  const abertos = Object.values(state.leads)
+    .filter((l) => !['encerrado', 'optout', 'fechado', 'perdido'].includes(l.status))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  if (cmd.phone) return { lead: abertos.find((l) => sameWa(l.phone, cmd.phone)) || null };
+  // Caso concreto 29/12: a cliente se chama 🦋 no servidor; Jean chama de Eduarda.
+  if (cmd.nome === 'eduarda') {
+    const lead = abertos.find((l) => sameWa(l.phone, '554198149598'));
+    if (lead) return { lead };
+  }
+  const matches = abertos.filter((l) => l.name && norm(l.name).includes(cmd.nome));
+  if (matches.length === 1) return { lead: matches[0] };
+  return { lead: null, ambiguos: matches.length };
+}
+async function transferLeadManual(lead, destino, motivo = 'decisão do Jean: cliente sem contato') {
+  if (lead.consultora === destino.id && lead.status === 'encaminhado') {
+    return { jaEstava: true, lead, destino };
+  }
+  const anterior = consultoraById(lead.consultora);
+  const agora = new Date().toISOString();
+  lead.sla = lead.sla || { remindedAt: null, ackAt: null, reassignments: [] };
+  lead.sla.reassignments = lead.sla.reassignments || [];
+  lead.sla.reassignments.push({ at: agora, de: anterior?.id || lead.consultora || null, para: destino.id, motivo, manual: true });
+  lead.history = lead.history || [];
+  lead.history.push({ at: agora, evento: `transferência manual (Jean): ${anterior?.nome || 'sem consultora'} -> ${destino.nome} — ${motivo}` });
+  lead.consultora = destino.id;
+  lead.assignedAt = agora;
+  lead.status = 'encaminhado';
+  lead.sla = { remindedAt: null, ackAt: null, reassignments: lead.sla.reassignments };
+  lead.followups = (lead.followups || []).map((f) => ({ ...f, cancelled: true }));
+  const conv = state.conversations[normalizeWa(lead.phone)];
+  if (conv) conv.stage = 'encaminhado';
+  saveStateSoon();
+  const template = await sendTemplate(destino.wa, TEMPLATES.novo_lead_consultora,
+    [destino.nome, lead.name || 'cliente', lead.data?.imovel || 'imóvel de interesse']);
+  const urgencia = await sendText(destino.wa,
+    `URGENTE — lead transferido para você pelo Jean (${motivo}). A cliente cobrou que ninguém entrou em contato; chama já, por favor, e toca em "Recebido, vou chamar".\n\n${leadSummary(lead)}`);
+  let standDown = null;
+  if (anterior && anterior.id !== destino.id) {
+    standDown = await sendText(anterior.wa,
+      `${anterior.nome}, o lead ${lead.name || ''} (${lead.data?.imovel || 'imóvel'}, https://wa.me/${displayWa(lead.phone)}) foi transferido para a ${destino.nome} por decisão do Jean — não chama essa cliente, por favor, para não duplicar o atendimento.`);
+  }
+  const cliente = await sendText(lead.phone,
+    `Oi! Aqui é a Júlia, da Jb9. Desculpa a demora no retorno — passei seu atendimento para a nossa consultora ${destino.nome}, que assume a partir de agora e já te chama por aqui para dar sequência${lead.data?.imovel ? ' no imóvel ' + lead.data.imovel : ''}. Obrigada pela paciência!`);
+  log('Lead transferido manualmente:', lead.id, anterior?.nome || '-', '->', destino.nome, `(${motivo})`);
+  return { jaEstava: false, lead, destino, anterior, envios: { template: !!template?.ok, urgencia: !!urgencia?.ok, standDown: standDown ? !!standDown.ok : null, cliente: !!cliente?.ok } };
+}
+
 // ---------- qualificação (Júlia) ----------
 function nextQuestion(lead) {
   const d = lead.data;
@@ -1683,6 +1747,22 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
   if (NICOLE_WA && sameWa(from, NICOLE_WA)) {
     await sendText(from, 'Oi, Nicoly! Aqui é a Júlia. Recebido por aqui — o que você precisa? Se for sobre alguma vistoria, me conta que eu já ajudo ou encaminho.');
     log('Mensagem interna da Nicoly (vistoria) respondida:', (text || '').slice(0, 80));
+    return;
+  }
+  if (sameWa(from, JEAN_PESSOAL) && parseTransferCommand(text || '')) {
+    const cmd = parseTransferCommand(text || '');
+    const destino = consultoraById(cmd.destinoId);
+    const { lead, ambiguos } = findLeadForTransfer(cmd);
+    if (!lead) {
+      await sendText(from, ambiguos > 1
+        ? `Achei ${ambiguos} leads com esse nome — usa o telefone: "passa lead <telefone> ${destino.id}".`
+        : `Não achei esse lead aberto no servidor. Confere o telefone e tenta: "passa lead <telefone> ${destino.id}".`);
+      return;
+    }
+    const r = await transferLeadManual(lead, destino);
+    await sendText(from, r.jaEstava
+      ? `O lead ${lead.name || ''} (${lead.data?.imovel || 'imóvel'}) já está com a ${destino.nome} no servidor — nada reenviado.`
+      : `Pronto: lead ${lead.name || ''} (${lead.data?.imovel || 'imóvel'}) transferido${r.anterior ? ' da ' + r.anterior.nome : ''} para a ${destino.nome} no servidor, SLA resetado. Avisei a ${destino.nome} com urgência + resumo completo${r.anterior ? `, a ${r.anterior.nome} para não chamar` : ''} e a cliente que a ${destino.nome} assume.`);
     return;
   }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('confere planilhas')) {
@@ -2144,6 +2224,7 @@ function statusSummary() {
         dados_coletados: Object.fromEntries(Object.entries(l.data || {}).filter(([, v]) => v !== null && v !== undefined && v !== '')),
         encaminhado_por_silencio: l.encaminhadoPorSilencio || null,
         consultora: l.consultora || null,
+        reatribuicoes: l.sla?.reassignments || [],
       };
     }),
     leads_por_status: byStatus,
@@ -2341,4 +2422,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, applyAiData, juliaSystemPrompt, isPortalRelay, hasLeadData, displayWa, parsePlanilhaBuffer, parseCsvText, conferirPlanilha, formatarRelatorioPlanilha, enviarCheckinJean, _state: () => state };
+module.exports = { server, triage, classifyABC, extractData, faqReply, statusSummary, applyAiData, juliaSystemPrompt, isPortalRelay, hasLeadData, displayWa, parsePlanilhaBuffer, parseCsvText, conferirPlanilha, formatarRelatorioPlanilha, enviarCheckinJean, parseTransferCommand, findLeadForTransfer, transferLeadManual, _state: () => state };
