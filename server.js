@@ -1799,6 +1799,11 @@ async function handleInbound({ from, name, text, type, media, detalhe }) {
     else await sendText(from,'Nenhum lead aguardando encaminhamento.');
     return;
   }
+  if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('envia gabriel isabele')) {
+    await sendText(CONSULTORAS[1].wa, 'Novo lead (indicação Chaves na Mão, encaminhado pelo Jean):\nNome: Gabriel\nTelefone: +55 31 97523-3033 (https://wa.me/5531975233033)\nE-mail: nascimentogabrieloliveira@hotmail.com\nProcura: alugar casa/sobrado, 3 quartos, ~225,8 m², Pilarzinho/Curitiba, valor aproximado R$ 5.000. Sem imóvel clicado — pode chamar direto, por favor?');
+    await sendText(from, 'Gabriel encaminhado para a Isabele.');
+    return;
+  }
   if (sameWa(from, JEAN_PESSOAL) && norm(text).includes('novidade equipe')) {
     await sendText(CONSULTORAS[0].wa, 'Novidade: agora você também pode me consultar direto por aqui. Manda "meus leads", "leads A" ou "status [nome do cliente]". Para atualizar, escreve por exemplo: "atualiza status Maria visita agendada". Também vale "proposta feita", "fechou" ou "perdeu". Você vê só os seus leads. Testa aí e me fala se respondeu certinho!');
     await sendText(CONSULTORAS[1].wa, 'Novidade: agora você também pode me consultar direto por aqui. Manda "meus leads", "leads A" ou "status [nome do cliente]". Para atualizar, escreve por exemplo: "atualiza status Maria visita agendada". Também vale "proposta feita", "fechou" ou "perdeu". Você vê só os seus leads. Testa aí e me fala se respondeu certinho!');
